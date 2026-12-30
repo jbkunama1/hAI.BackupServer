@@ -380,6 +380,7 @@ class Bot:
     def run_forever(self):
         offset, fails, last_tick = int(self.state.get("tg_offset", "0")), 0, 0.0
         while True:
+            heartbeat()
             try:
                 for upd in self.tg.call("getUpdates", timeout=25, offset=offset, allowed_updates=["message", "callback_query"]):
                     offset = upd["update_id"] + 1
@@ -396,6 +397,15 @@ class Bot:
             if time.time() - last_tick >= 30:
                 self.tick()
                 last_tick = time.time()
+
+
+def heartbeat(path="/tmp/heartbeat"):
+    """Lebenszeichen fuer den Docker-Healthcheck."""
+    try:
+        with open(path, "a"):
+            os.utime(path, None)
+    except OSError:
+        pass
 
 
 def main():

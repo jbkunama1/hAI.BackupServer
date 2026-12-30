@@ -18,4 +18,8 @@ RUN for f in templates/base.html templates/dashboard.html templates/host_form.ht
 
 EXPOSE 8080
 
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=4).status == 200 else 1)"
+
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8080"]
+

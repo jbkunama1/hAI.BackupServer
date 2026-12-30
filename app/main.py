@@ -229,6 +229,12 @@ def api_events(after: int = 0, types: str = "run_error", limit: int = 100, actor
     return {"events": svc.store.events_after(after, wanted, min(limit, 200))}
 
 
+@app.get("/healthz", summary="Docker-Healthcheck ohne Login", tags=["system"], include_in_schema=False)
+def healthz():
+    svc.store.meta_get("x")          # Datenbank erreichbar
+    return {"status": "ok"}
+
+
 @app.get("/api/health", summary="Health-Check", tags=["system"])
 def health(_: str = Depends(require_admin)):
     svc.store.meta_get("x")
