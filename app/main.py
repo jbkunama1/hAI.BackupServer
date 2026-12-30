@@ -273,6 +273,10 @@ def _host_from_form(form: dict, host_id: str) -> HostConfig:
         nas_mount=str(form.get("nas_mount", "")).strip(),
         containers=svc.parse_containers(str(form.get("containers_raw", ""))),
         db_containers=svc.parse_db_containers(str(form.get("db_containers_raw", ""))),
+        extra_paths=svc.parse_extra_paths(str(form.get("extra_paths_raw", ""))),
+        native_dbs=[k for k in ("mariadb", "postgres") if form.get(f"native_{k}")],
+        cron_schedule=str(form.get("cron_schedule", "")).strip(),
+        dest_name=str(form.get("dest_name", "")).strip(),
         expected_interval_hours=v.number(form.get("expected_interval_hours"), "Intervall", 1, 744, None),
         auto_update=bool(form.get("auto_update")))
 
@@ -280,7 +284,7 @@ def _host_from_form(form: dict, host_id: str) -> HostConfig:
 @app.get("/hosts/new")
 def new_host_form(request: Request, user: str = Depends(require_admin)):
     return page(request, "host_form.html", user, "new", host=None, action_url="/hosts/new", containers_raw="",
-                db_containers_raw="", nas_mount_default=svc.cfg().get("nas_mount_default", "highfishNAS25"))
+                db_containers_raw="", extra_paths_raw="", nas_mount_default=svc.cfg().get("nas_mount_default", "highfishNAS25"))
 
 
 @app.post("/hosts/new")
@@ -302,10 +306,10 @@ def host_detail(request: Request, host_id: str, user: str = Depends(require_admi
 @app.get("/hosts/{host_id}/edit")
 def edit_host_form(request: Request, host_id: str, user: str = Depends(require_admin)):
     host = svc.host(host_id)
-    raw_c = "\n".join(";".join([c.name, *c.all_paths()]) for c in host.containers)
     raw_d = "\n".join(f"{d.name};{d.db_user}" for d in host.db_containers)
     return page(request, "host_form.html", user, "dashboard", host=host, action_url=f"/hosts/{host_id}/edit",
-                containers_raw=raw_c, db_containers_raw=raw_d, nas_mount_default="")
+                containers_raw=svc.format_containers(host), db_containers_raw=raw_d,
+                extra_paths_raw=svc.format_extra_paths(host), nas_mount_default="")
 
 
 @app.post("/hosts/{host_id}/edit")
@@ -314,6 +318,14 @@ async def update_host(request: Request, host_id: str, user: str = Depends(requir
     check_csrf(user, str(form.get("csrf", "")))
     svc.host(host_id)
     svc.save_host(_host_from_form(form, host_id), user)
+    return RedirectResponse(f"/hosts/{host_id}", status_code=303)
+
+
+@app.post("/hosts/{host_id}/inventory")
+async def inventory_form(request: Request, host_id: str, user: str = Depends(require_admin)):
+    form = await request.form()
+    check_csrf(user, str(form.get("csrf", "")))
+    svc.apply_inventory(host_id, [str(p) for p in form.getlist("path")], user)
     return RedirectResponse(f"/hosts/{host_id}", status_code=303)
 
 
@@ -333,3 +345,4 @@ async def delete_form(request: Request, host_id: str, user: str = Depends(requir
         raise HTTPException(400, "Bestaetigung stimmt nicht mit der Host-ID ueberein")
     svc.delete_host(host_id, user)
     return RedirectResponse("/", status_code=303)
+

@@ -38,7 +38,8 @@ Beide installieren `/opt/backup/full_backup_<ID>.sh` und `/etc/cron.d/hai-backup
 
 1. Ersten Lauf manuell starten, `/var/log/backup_<ID>.log` und das Dashboard prüfen.
 2. Zieldateien auf dem NAS kontrollieren (Image-Archive, `*_data`, `paths_map.txt`, DB-Dumps).
-3. **Restore-Test** in einer getrennten Umgebung durchführen ([Anleitung](https://github.com/jbkunama1/hAI.FullBackupScript/blob/main/docs/RESTORE.md)).
+3. **Restore-Test** in einer getrennten Umgebung durchführen ([Anleitung](RESTORE.md)).
+4. Erst danach den alten Backup-Cronjob des Hosts (z. B. `full_backup_15.sh` in der Crontab, hc-ping) entfernen.
 
 ## 5. Änderungen und Entfernen
 
@@ -50,3 +51,4 @@ Beide installieren `/opt/backup/full_backup_<ID>.sh` und `/etc/cron.d/hai-backup
 - Beim ersten Start vergibt der Server für bestehende Hosts Tokens und importiert `reports.json` (Original bleibt).
 - Rückfall: vorherige Image-Tags (`sha-<Commit>`) in der Compose-Datei eintragen. Unveränderte Alt-Hosts bleiben im alten Format. Wurde ein Host aber per Web-UI oder Enroll gespeichert, enthält er das Feld `volume_paths`, das ältere Versionen nicht lesen können – dann die gesicherte `hosts.yml` zurückspielen.
 - Vor größeren Updates `app/config/` sichern.
+

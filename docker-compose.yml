@@ -18,8 +18,9 @@ services:
       # Leer = Enrollment deaktiviert (fail-closed)
       - ENROLL_TOKEN=${ENROLL_TOKEN:-}
     volumes:
-      # hosts.yml + backupserver.db (SQLite) leben hier und bleiben bei Redeploys erhalten
-      - ./app/config:/app/config
+      # hosts.yml + backupserver.db (SQLite) liegen fest auf dem Host, unabhaengig vom Commit-Ordner
+      # des Portainer-Git-Stacks (./app/config waere nach jedem neuen Commit ein neuer, leerer Ordner).
+      - ${CONFIG_HOST_DIR:-/opt/hai-backupserver/config}:/app/config
       - generated_scripts:/app/generated
 
   backup-mcp:
@@ -73,8 +74,8 @@ services:
       - TZ=Europe/Berlin
     volumes:
       - /etc/localtime:/etc/localtime:ro
-      # Pfad anpassen: Root des SMB-Shares "highfishNAS25" auf 192.168.178.26
-      - /mnt/highfishNAS25/Sicherung:/srv:rw
+      # Backup-Ziel aller Hosts (auf ssh26: /mnt/highfishNAS25 -> /mnt/USBHDD_SERVERBACKUP)
+      - ${BACKUP_ROOT:-/mnt/highfishNAS25/Sicherung}:/srv:rw
       - filebrowser_config:/config
       - filebrowser_db:/database
 
@@ -89,3 +90,4 @@ volumes:
 networks:
   highfishNetwork:
     external: true
+

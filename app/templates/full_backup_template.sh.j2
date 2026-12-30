@@ -15,7 +15,8 @@ NAS_MOUNT={{ nas_mount|shq }}
 NAS_BASE_PATH={{ nas_base_path|shq }}
 REQUIRE_NAS_MOUNT={{ 'true' if require_nas_mount else 'false' }}
 NAS_FSTYPES={{ nas_fstypes|shq }}
-BACKUP_DEST="${NAS_BASE_PATH}/${HOSTNAME_CFG}"
+DEST_NAME={{ dest_name|shq }}
+BACKUP_DEST="${NAS_BASE_PATH}/${DEST_NAME}"
 ORCH_URL={{ orchestrator_url|shq }}
 HOST_TOKEN={{ host_token|shq }}
 AUTO_UPDATE={{ 'true' if auto_update else 'false' }}
@@ -163,34 +164,130 @@ check_nas() {
   rm -f "$t"
 }
 
+# Muster fuer rsync --exclude-from entschaerfen (Dateinamen mit [ ] * ? \)
+rsync_escape() { sed -e 's/[][*?\\]/\\&/g'; }
+
+# sync_dir QUELLE ZIEL BEZEICHNUNG [Regeln...]
+#   x:MUSTER        ausschliessen (rsync-Muster)
+#   d:ORDNER/:TAGE  in ORDNER nur Dateien der letzten TAGE sichern
+#   k:ORDNER/:N     in ORDNER nur die N neuesten Dateien sichern
+#   fs              nicht in andere Dateisysteme absteigen (-x)
+# Ausgeschlossenes wird auch im Ziel entfernt (--delete-excluded).
+sync_dir() {
+  local src="$1" dest="$2" label="$3" tok spec dir n ef rc pre
+  shift 3
+  local args=(-a --delete --delete-excluded)
+  ef="$(mktemp "${STATE_DIR}/excl.XXXXXX" 2>/dev/null || mktemp)"
+  for tok in "$@"; do
+    case "$tok" in
+      x:*) args+=("--exclude=${tok#x:}") ;;
+      fs) args+=(-x) ;;
+      d:*|k:*)
+        spec="${tok#?:}"; n="${spec##*:}"; dir="${spec%:*}"
+        [ -d "${src}/${dir}" ] || continue
+        pre="/${dir}"; [ "$dir" = "./" ] && pre="/"
+        if [ "${tok%%:*}" = "d" ]; then
+          find "${src}/${dir}" -type f -mtime +"$n" -printf '%P\n' 2>/dev/null
+        else
+          find "${src}/${dir}" -maxdepth 1 -type f -printf '%T@ %P\n' 2>/dev/null | sort -rn | tail -n +$((n + 1)) | cut -d' ' -f2-
+        fi | rsync_escape | sed "s|^|${pre}|" >> "$ef"
+        ;;
+    esac
+  done
+  [ -s "$ef" ] && args+=("--exclude-from=${ef}")
+  mkdir -p "$dest"
+  rsync "${args[@]}" -- "${src}/" "${dest}/"
+  rc=$?
+  rm -f "$ef"
+  case "$rc" in
+    0)  echo "${dest#"${RUN_DEST}/"} <- ${src}" >> "${RUN_DEST}/paths_map.txt" ;;
+    24) echo "${dest#"${RUN_DEST}/"} <- ${src}" >> "${RUN_DEST}/paths_map.txt"
+        note_warn "Waehrend der Sicherung von ${src} (${label}) sind Dateien verschwunden" ;;
+    *)  note_fail "rsync ${src} (${label}) fehlgeschlagen (Exit ${rc})" ;;
+  esac
+}
+
+# backup_container NAME BILD(true|false) ANZAHL_REGELN [Regeln...] [Pfade...]
 backup_container() {
-  local name="$1" tag out p dest i=0
-  shift
+  local name="$1" save_image="$2" nrules="$3" tag out p dest i=0
+  shift 3
+  local rules=("${@:1:$nrules}")
+  shift "$nrules"
   if ! docker inspect "$name" >/dev/null 2>&1; then
     note_warn "Container ${name} nicht gefunden - uebersprungen"
     return 0
   fi
   log "Sichere Container ${name}"
-  tag="hai-backup-tmp:${name}-${TIMESTAMP}"
-  out="${RUN_DEST}/${name}_image_${TIMESTAMP}.tar.gz"
-  if docker commit "$name" "$tag" >/dev/null 2>&1 && docker save "$tag" | gzip > "$out"; then
-    :
-  else
-    note_fail "Image-Sicherung ${name} fehlgeschlagen"
-    rm -f "$out"
+  if [ "$save_image" = "true" ]; then
+    tag="hai-backup-tmp:${name}-${TIMESTAMP}"
+    out="${RUN_DEST}/${name}_image.tar.gz"
+    if docker commit "$name" "$tag" >/dev/null 2>&1 && docker save "$tag" | gzip > "${out}.part"; then
+      mv -f "${out}.part" "$out"
+    else
+      note_fail "Image-Sicherung ${name} fehlgeschlagen"
+      rm -f "${out}.part"
+    fi
+    docker rmi "$tag" >/dev/null 2>&1 || true
   fi
-  docker rmi "$tag" >/dev/null 2>&1 || true
+  docker inspect --format '{{ '{{.Config.Image}}' }}' "$name" > "${RUN_DEST}/${name}_image.txt" 2>/dev/null || true
   for p in "$@"; do
     i=$((i + 1))
     if [ "$i" -eq 1 ]; then dest="${RUN_DEST}/${name}_data"; else dest="${RUN_DEST}/${name}_data_${i}"; fi
     if [ ! -d "$p" ]; then note_fail "Datenpfad ${p} (${name}) existiert nicht"; continue; fi
-    mkdir -p "$dest"
-    if rsync -a --delete -- "${p}/" "${dest}/"; then
-      echo "$(basename "$dest") <- ${p}" >> "${RUN_DEST}/paths_map.txt"
-    else
-      note_fail "rsync ${p} (${name}) fehlgeschlagen"
-    fi
+    sync_dir "$p" "$dest" "$name" "${rules[@]}"
   done
+}
+
+# backup_path PFAD [Regeln...]  -> Ziel files/<pfad>
+backup_path() {
+  local p="$1"
+  shift
+  if [ ! -e "$p" ]; then note_warn "Pfad ${p} existiert nicht - uebersprungen"; return 0; fi
+  log "Sichere Pfad ${p}"
+  if [ -d "$p" ]; then
+    sync_dir "$p" "${RUN_DEST}/files${p}" "$p" fs "$@"
+  else
+    mkdir -p "$(dirname "${RUN_DEST}/files${p}")"
+    rsync -a -- "$p" "${RUN_DEST}/files${p}" || note_fail "rsync ${p} fehlgeschlagen"
+  fi
+}
+
+backup_native_db() {
+  local kind="$1" out bin
+  out="${RUN_DEST}/db_${kind}.sql.gz"
+  log "Erzeuge Dump der lokalen Datenbank ${kind}"
+  case "$kind" in
+    mariadb)
+      bin="$(command -v mariadb-dump || command -v mysqldump || true)"
+      [ -n "$bin" ] || { note_fail "mariadb-dump/mysqldump nicht gefunden"; return 0; }
+      if "$bin" --all-databases --single-transaction --routines --events | gzip > "${out}.part"; then
+        mv -f "${out}.part" "$out"
+      else
+        note_fail "Dump ${kind} fehlgeschlagen"; rm -f "${out}.part"
+      fi ;;
+    postgres)
+      command -v pg_dumpall >/dev/null 2>&1 || { note_fail "pg_dumpall nicht gefunden"; return 0; }
+      if runuser -u postgres -- pg_dumpall | gzip > "${out}.part"; then
+        mv -f "${out}.part" "$out"
+      else
+        note_fail "Dump ${kind} fehlgeschlagen"; rm -f "${out}.part"
+      fi ;;
+  esac
+}
+
+# Kleine Systemuebersicht fuer den Neuaufbau (keine Geheimnisse)
+backup_system_info() {
+  local d="${RUN_DEST}/system"
+  mkdir -p "$d"
+  { uname -a; cat /etc/os-release 2>/dev/null; } > "${d}/system.txt" 2>/dev/null || true
+  command -v dpkg >/dev/null 2>&1 && dpkg --get-selections > "${d}/packages.txt" 2>/dev/null
+  command -v apt-mark >/dev/null 2>&1 && apt-mark showmanual > "${d}/packages-manual.txt" 2>/dev/null
+  command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files --state=enabled --no-legend > "${d}/enabled-units.txt" 2>/dev/null
+  { df -hT; echo; lsblk -f 2>/dev/null; } > "${d}/disks.txt" 2>/dev/null || true
+  if command -v docker >/dev/null 2>&1; then
+    docker ps -a --format '{{ '{{.Names}}\t{{.Image}}\t{{.Status}}' }}' > "${d}/docker-ps.txt" 2>/dev/null || true
+  fi
+  return 0
 }
 
 backup_db() {
@@ -211,19 +308,29 @@ backup_main() {
   log "=== Start Backup ${HOSTNAME_CFG} (Host-ID ${HOST_ID}, Lauf ${RUN_ID}) ==="
   emit_report running 0 "Lauf gestartet" || true
   auto_update
+{% if uses_docker %}
   command -v docker >/dev/null 2>&1 || fatal "docker nicht gefunden"
+{% endif %}
   command -v rsync >/dev/null 2>&1 || fatal "rsync nicht gefunden"
   check_nas
   if [ "$ENABLE_VERSIONING" = "true" ]; then RUN_DEST="${BACKUP_DEST}/${TIMESTAMP}"; else RUN_DEST="${BACKUP_DEST}/current"; fi
   mkdir -p "$RUN_DEST" || fatal "Laufverzeichnis ${RUN_DEST} nicht anlegbar"
   : > "${RUN_DEST}/paths_map.txt"
 {% for c in containers %}
-  backup_container {{ c.name|shq }}{% for p in c.paths %} {{ p|shq }}{% endfor %}
+  backup_container {{ c.name|shq }} {{ 'true' if c.save_image else 'false' }} {{ c.rules|length }}{% for r in c.rules %} {{ r|shq }}{% endfor %}{% for p in c.paths %} {{ p|shq }}{% endfor %}
 
 {% endfor %}
 {% for d in db_containers %}
   backup_db {{ d.name|shq }} {{ d.db_user|shq }}
 {% endfor %}
+{% for p in extra_paths %}
+  backup_path {{ p.path|shq }}{% for r in p.rules %} {{ r|shq }}{% endfor %}
+
+{% endfor %}
+{% for k in native_dbs %}
+  backup_native_db {{ k|shq }}
+{% endfor %}
+  backup_system_info
   log "Sichere Crontab"
   crontab -l > "${RUN_DEST}/my_crontab_${HOST_ID}.backup" 2>/dev/null || log "Hinweis: keine Crontab fuer diesen Benutzer"
   if [ "$ENABLE_VERSIONING" = "true" ]; then
@@ -235,3 +342,4 @@ backup_main() {
 
 backup_main
 exit $?
+

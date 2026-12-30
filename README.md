@@ -24,14 +24,17 @@
 | 🖥️ Adminmenü | Dashboard, Monitoring-Historie, Host-Verwaltung, Einrichtungs-Anleitung, Einstellungen, Audit-Log |
 | 🚀 Enrollment | `enroll.sh`: erkennt Container und Datenpfade, registriert den Host, richtet Script + Cron ein |
 | 🧩 Bootstrap | Host manuell anlegen und individuelles Installationsscript laden – parallel zu Enroll nutzbar |
-| 📦 Backup | Container-Images, mehrere Datenpfade je Container, PostgreSQL-Dumps, Crontab |
+| 📦 Backup | Container-Daten, Images nur bei lokal gebauten Images, PostgreSQL-Dumps, Crontab |
+| 🐧 Linux-Hosts | Pfade ohne Docker (`/etc`, `/opt/*`, `/home/*`, `/root`), lokale MariaDB/PostgreSQL-Dumps, Paketliste und Systeminfo |
+| 🔎 Scan | `enroll.sh --scan` untersucht den Host und schlägt vor, was gesichert werden sollte; Auswahl per Häkchen im Adminmenü |
+| ✂️ Regeln | `!muster` ausschließen, `~log/:90` nur die letzten 90 Tage, `#ordner/:2` nur die 2 neuesten Dateien |
 | 🛡️ Schutz | Abbruch ohne NAS-Mount, Lock gegen Überlappung, Warnung statt falschem „OK“ |
 | 📊 Monitoring | Läufe mit Historie, Zustände (OK, Warnung, Fehler, überfällig, unklar, pausiert) |
 | 🤖 Telegram | Fehler sofort, Erfolge als Tagesdigest, Adminmenü mit Bestätigungen |
 | 🔌 MCP / API | Sieben MCP-Tools und REST-API für Agenten |
 | 📂 Filebrowser | Backup-Ziel im Browser durchsuchen |
 
-Baut auf [hAI.FullBackupScript](https://github.com/jbkunama1/hAI.FullBackupScript) auf. Die Sicherung läuft **auf dem jeweiligen Host**, der Orchestrator verwaltet Konfiguration, Scripte und Reports.
+Das frühere Repository hAI.FullBackupScript ist hier aufgegangen: Das Client-Script ist [`app/templates/full_backup_template.sh.j2`](app/templates/full_backup_template.sh.j2), die Restore-Anleitung liegt unter [`docs/RESTORE.md`](docs/RESTORE.md). Die Sicherung läuft **auf dem jeweiligen Host**, der Orchestrator verwaltet Profile, erzeugt daraus je Gerät ein eigenes Script und sammelt die Reports.
 
 ## 🌐 Architektur
 
@@ -86,11 +89,24 @@ Images: `ghcr.io/jbkunama1/hai.backupserver-{orchestrator,mcp,telegram}:latest` 
 3. Umgebungsvariablen aus [`.env.example`](.env.example) eintragen (Pflicht: `BASIC_AUTH_PASSWORD`).
 4. Deploy; bei Updates **Pull and redeploy** mit Image-Aktualisierung.
 
-`./app/config` (enthält `hosts.yml` und `backupserver.db`) muss erhalten bleiben – Stack nicht löschen, ohne vorher zu sichern. Die Templates stammen aus dem Image; es gibt keinen Template-Bind-Mount mehr.
+`hosts.yml` und `backupserver.db` liegen auf dem Host unter `CONFIG_HOST_DIR` (Standard `/opt/hai-backupserver/config`). Früher war es `./app/config` im Commit-Ordner von Portainer, der bei jedem neuen Commit neu angelegt wird. Vor dem ersten Redeploy mit dieser Version deshalb einmalig umziehen:
+
+```bash
+mkdir -p /opt/hai-backupserver/config
+cp -a /data/compose/<stack-id>/<commit>/app/config/. /opt/hai-backupserver/config/   # Pfad: docker inspect backup-orchestrator
+```
+
+Die Templates stammen aus dem Image; es gibt keinen Template-Bind-Mount.
 
 ## 🖥️ Hosts anbinden
 
-**Voraussetzung auf jedem Client:** Docker, rsync, curl, findmnt und das NAS **bereits gemountet** unter `/mnt/highfishNAS25/Sicherung` – kein Script richtet einen Mount ein. Prüfen: `findmnt -T /mnt/highfishNAS25/Sicherung` muss das NAS zeigen, nicht `/`.
+**Voraussetzung auf jedem Client:** rsync, curl, findmnt (Docker nur, wenn Container gesichert werden) und die Freigabe **bereits gemountet** – kein Script richtet einen Mount ein. Standard für alle Geräte ist die Samba-Freigabe `highfishNAS25` auf ssh26 (liegt dort auf der USB-Platte `/mnt/USBHDD_SERVERBACKUP`):
+
+```fstab
+//192.168.178.26/highfishNAS25 /mnt/highfishNAS25 cifs credentials=/root/.smb-highfishNAS25,iocharset=utf8,vers=3.1.1,nofail,noauto,x-systemd.automount 0 0
+```
+
+Die Datei `/root/.smb-highfishNAS25` (`chmod 600`) enthält `username=` und `password=` – nie ins Repository. Prüfen: `ls /mnt/highfishNAS25/Sicherung && findmnt -T /mnt/highfishNAS25/Sicherung` muss die Freigabe zeigen, nicht `/`. Jeder Host schreibt nach `Sicherung/<name>_<ip>`, z. B. `highfishFHEM15_15`.
 
 **A) Enroll (empfohlen)** – `ENROLL_TOKEN` am Server setzen, dann auf dem Host:
 
@@ -108,6 +124,28 @@ less bootstrap.sh && sudo bash bootstrap.sh --run-now
 ```
 
 Beide legen `/etc/cron.d/hai-backup-<ID>` an (idempotent) und nutzen ein Host-Token. Details: [Enrollment](docs/ENROLLMENT.md) · [Rollout](docs/ROLLOUT.md).
+
+### Profil je Gerät
+
+Im Adminmenü unter **Bearbeiten** pflegst du pro Gerät Zielordner, eigene Uhrzeit, Container, Zusatzpfade und lokale Datenbanken. Eine Zeile pro Eintrag:
+
+```text
+Container:    highfish15_fhem;/opt/fhem;~log/:90
+              pihole;/opt/pihole/etc;!listsCache/;!pihole-FTL.db
+              hai-epg;/mnt/.../_data;-image
+Zusatzpfade:  /etc;!pihole/listsCache/;!pihole/pihole-FTL.db
+              /home/BACKUP/FHEMBackup;#./:2
+              /root;!.cache/;!node_modules/
+```
+
+| Regel | Wirkung |
+|---|---|
+| `!muster` | nicht sichern (rsync-Muster); schon gesicherte Treffer werden aus dem Backup entfernt |
+| `~ordner/:90` | in diesem Unterordner nur Dateien der letzten 90 Tage |
+| `#ordner/:2` | nur die 2 neuesten Dateien; `#./:2` gilt für den Pfad selbst |
+| `-image` | Container-Image nicht exportieren (bei GHCR/Docker-Hub-Images, die sich neu laden lassen) |
+
+`enroll.sh` setzt diese Regeln für Pi-hole (`listsCache/`, `pihole-FTL.db`) und FHEM (`log/` 90 Tage, FHEM-Backups nur die 2 neuesten) automatisch und exportiert Images nur, wenn sie lokal gebaut wurden.
 
 ## 📊 Monitoring
 
@@ -135,6 +173,8 @@ Details und Grenzen: [Monitoring](docs/MONITORING.md).
 | `ORCHESTRATOR_HOST` | `192.168.178.26` | Adresse in generierten Scripten |
 | `CRON_SCHEDULE` | `0 3 * * *` | Zeitplan auf den Clients |
 | `ENROLL_TOKEN` | leer = aus | Token für `enroll.sh` |
+| `CONFIG_HOST_DIR` | `/opt/hai-backupserver/config` | Host-Ordner für `hosts.yml` und Datenbank |
+| `BACKUP_ROOT` | `/mnt/highfishNAS25/Sicherung` | Backup-Ziel, das der Filebrowser zeigt |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_ALLOWED_USER_IDS` | leer = Bot inaktiv | Bot-Zugang |
 | `DIGEST_TIME` / `DIGEST_TZ` | `08:00` / `Europe/Berlin` | Tagesdigest |
 | `DB_PATH`, `CONFIG_DIR`, `GENERATED_DIR` | unter `/app/config` bzw. `/app/generated` | Speicherorte |
@@ -171,8 +211,9 @@ Geprüft werden Validierung, SQLite-Speicher (parallele Schreibzugriffe, Migrati
 
 ## 📚 Dokumentation
 
-[Architektur](docs/ARCHITECTURE.md) · [Rollout](docs/ROLLOUT.md) · [Enrollment](docs/ENROLLMENT.md) · [Monitoring](docs/MONITORING.md) · [Telegram](docs/TELEGRAM.md) · [MCP-Integration](docs/mcp_integration.md) · [Restore-Anleitung](https://github.com/jbkunama1/hAI.FullBackupScript/blob/main/docs/RESTORE.md)
+[Architektur](docs/ARCHITECTURE.md) · [Rollout](docs/ROLLOUT.md) · [Enrollment](docs/ENROLLMENT.md) · [Monitoring](docs/MONITORING.md) · [Telegram](docs/TELEGRAM.md) · [MCP-Integration](docs/mcp_integration.md) · [Restore-Anleitung](docs/RESTORE.md)
 
 ## 📄 Lizenz
 
 MIT – siehe [LICENSE](LICENSE). Keine Gewährleistung für Datensicherheit. Ein Backup ist erst durch einen erfolgreichen Restore-Test praktisch überprüft.
+
