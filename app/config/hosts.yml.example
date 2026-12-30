@@ -25,26 +25,45 @@ monitoring:
   require_nas_mount: true       # Client bricht ab, wenn der Zielpfad kein Mount ist
   nas_fstypes: ""               # z. B. "cifs nfs4"; leer = jedes Dateisystem ausser "/"
 
+# Regeln je Container bzw. Zusatzpfad:
+#   excludes:    rsync-Muster, die nicht gesichert werden (und aus dem Backup verschwinden)
+#   max_days:    "ordner/:TAGE"  -> in diesem Unterordner nur Dateien der letzten TAGE
+#   keep_newest: "ordner/:N"     -> nur die N neuesten Dateien ("./:N" = der Pfad selbst)
+#   save_image:  false           -> Image nicht exportieren (aus GHCR/Docker Hub neu ladbar)
 hosts:
-  - host_name: "highfish5"
-    host_id: "5"
+  # Docker-Host mit FHEM (ssh15)
+  - host_name: "highfishFHEM15"
+    host_id: "15"
+    dest_name: "highfishFHEM15_15"     # Zielordner nach Schema name_ip
+    cron_schedule: "15 3 * * *"
     nas_mount: "highfishNAS25"
     containers:
-      - name: "bierkaessle_bot"
-        volume_paths:           # mehrere Datenpfade je Container moeglich
-          - "/mnt/dietpi_userdata/docker-data/volumes/bierkaessle_bot_data/_data"
-      - name: "homeassistant"
-        volume_paths:
-          - "/mnt/dietpi_userdata/docker-data/volumes/homeassistant_config/_data"
+      - name: "highfish15_fhem"
+        volume_paths: ["/opt/fhem"]
+        max_days: ["log/:90"]
+      - name: "deconz_conbee"
+        volume_paths: ["/opt/deconz"]
+      - name: "fhem-control-desk"
+        volume_paths: ["/mnt/dietpi_userdata/docker-data/volumes/hai-fhemcontroldesk_fhem_desk_data/_data"]
+        save_image: false
     db_containers: []
+    extra_paths:
+      - path: "/home/BACKUP/FHEMBackup"
+        keep_newest: ["./:2"]
+      - path: "/etc"
+      - path: "/srv/docker/fhempy"
 
-  - host_name: "highfish10"
-    host_id: "10"
+  # Linux-Host ohne Docker (ssh25)
+  - host_name: "highfishCalendar-25"
+    host_id: "25"
+    dest_name: "highfishCalendar-25_25"
+    cron_schedule: "45 3 * * *"
     nas_mount: "highfishNAS25"
-    containers:
-      - name: "matchtreff_padel_web"
-        volume_paths:
-          - "/mnt/dietpi_userdata/docker-data/volumes/matchtreff_padel_web_data/_data"
-    db_containers:
-      - name: "hai_anythingmcp_postgres"
-        db_user: "postgres"
+    containers: []
+    db_containers: []
+    extra_paths:
+      - path: "/etc"
+      - path: "/root"
+        excludes: [".cache/", "node_modules/"]
+    native_dbs: []
+

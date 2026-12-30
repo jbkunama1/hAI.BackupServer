@@ -93,8 +93,34 @@ def test_mutating_json_endpoint_needs_xhr_header(api):
     assert c.post("/api/hosts/a/pause", auth=ADMIN, json={"paused": True}, headers={"X-Requested-With": "x"}).status_code == 200
 
 
+def test_linux_host_form_and_inventory(api):
+    c, m = api
+    good = m.csrf_token("admin")
+    form = {"csrf": good, "host_name": "alpha", "nas_mount": "n", "dest_name": "alpha_7", "cron_schedule": "40 2 * * *",
+            "containers_raw": "", "db_containers_raw": "", "native_mariadb": "on",
+            "extra_paths_raw": "/etc\n/opt/fhem;~log/:90;!cache/"}
+    r = c.post("/hosts/a/edit", auth=ADMIN, data=form, follow_redirects=False)
+    assert r.status_code == 303, r.text
+    h = m.svc.host("a")
+    assert [p.path for p in h.extra_paths] == ["/etc", "/opt/fhem"] and h.native_dbs == ["mariadb"]
+    script = c.get("/script/a", headers={"X-Host-Token": tok(m, "a")}).text
+    assert "backup_path /etc" in script and "d:log/:90" in script and "backup_native_db mariadb" in script
+    assert 'command -v docker >/dev/null 2>&1 || fatal' not in script                     # Host ohne Container
+    assert "40 2 * * *" in c.get("/bootstrap/a", auth=ADMIN).text
+    m.svc.enroll({"host_name": "alpha", "fingerprint": "f" * 32})                          # anderer Host, egal
+    m.svc.config.update(lambda cfg: cfg["hosts"][0].update({"inventory": [{"path": "/srv/x", "kind": "srv", "size_kb": 1,
+                                                                            "recommended": True, "note": ""}]}))
+    assert "/srv/x" in c.get("/hosts/a", auth=ADMIN).text
+    r = c.post("/hosts/a/inventory", auth=ADMIN, data={"csrf": good, "path": ["/srv/x"]}, follow_redirects=False)
+    assert r.status_code == 303 and "/srv/x" in [p.path for p in m.svc.host("a").extra_paths]
+    assert c.post("/hosts/a/inventory", auth=ADMIN, data={"path": ["/srv/x"]}).status_code == 403
+    bad = dict(form, extra_paths_raw="/proc")
+    assert c.post("/hosts/a/edit", auth=ADMIN, data=bad).status_code == 400
+
+
 def test_pages_render(api):
     c, _ = api
     for path in ["/", "/monitoring", "/enroll", "/settings", "/hosts/new", "/hosts/a", "/hosts/a/edit"]:
         r = c.get(path, auth=ADMIN)
         assert r.status_code == 200, path
+

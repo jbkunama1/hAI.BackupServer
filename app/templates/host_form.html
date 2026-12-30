@@ -7,12 +7,22 @@
   <label>Hostname<input name="host_name" value="{{ host.host_name if host else '' }}" required pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,62}"></label>
   <label>Host-ID (A–Z, 0–9, _ -)<input name="host_id" value="{{ host.host_id if host else '' }}" required pattern="[A-Za-z0-9_\-]{1,32}"{% if host %} readonly{% endif %}></label>
   <label>NAS-Bezeichnung<input name="nas_mount" value="{{ host.nas_mount if host else nas_mount_default }}" required></label>
-  <label>Container – eine Zeile pro Container: <code class="inline">name;/pfad1;/pfad2</code>
+  <label>Zielordner auf dem NAS (leer = Hostname; Schema <code class="inline">name_ip</code>, z. B. highfishFHEM15_15)<input name="dest_name" value="{{ host.dest_name if host else '' }}" pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,62}"></label>
+  <label>Zeitplan (Cron, leer = globaler Standard)<input name="cron_schedule" value="{{ host.cron_schedule if host else '' }}" placeholder="15 3 * * *"></label>
+  <label>Container – eine Zeile pro Container: <code class="inline">name;/pfad1;/pfad2;!ausschluss;~log/:90;#backup/:2;-image</code>
     <textarea name="containers_raw" rows="6">{{ containers_raw }}</textarea></label>
   <label>PostgreSQL-Container – <code class="inline">name;benutzer</code>
     <textarea name="db_containers_raw" rows="3">{{ db_containers_raw }}</textarea></label>
+  <label>Zusatzpfade ohne Docker – eine Zeile pro Pfad: <code class="inline">/opt/fhem;~log/:90</code>
+    <textarea name="extra_paths_raw" rows="6">{{ extra_paths_raw }}</textarea></label>
+  <p class="muted">Regeln: <code class="inline">!muster</code> ausschließen · <code class="inline">~ordner/:90</code> nur Dateien der letzten 90 Tage · <code class="inline">#ordner/:2</code> nur die 2 neuesten Dateien · <code class="inline">-image</code> Container-Image nicht sichern (für Images aus einer Registry). Ausgeschlossenes wird auch aus dem Backup entfernt.</p>
+  <fieldset><legend>Lokale Datenbanken (ohne Docker) als Dump sichern</legend>
+    <label><input type="checkbox" name="native_mariadb"{% if host and 'mariadb' in host.native_dbs %} checked{% endif %}> MariaDB/MySQL</label>
+    <label><input type="checkbox" name="native_postgres"{% if host and 'postgres' in host.native_dbs %} checked{% endif %}> PostgreSQL</label>
+  </fieldset>
   <label>Erwartetes Intervall in Stunden (leer = globaler Standard)<input name="expected_interval_hours" value="{{ host.expected_interval_hours if host and host.expected_interval_hours else '' }}" inputmode="decimal"></label>
   <label><input type="checkbox" name="auto_update"{% if host and host.auto_update %} checked{% endif %}> Script-Auto-Update auf dem Client (wirksam ab dem übernächsten Lauf, nur mit gültiger Syntax)</label>
   <button class="btn" type="submit">Speichern</button> <a class="btn secondary" href="/">Abbrechen</a>
 </form>
 {% endblock %}
+

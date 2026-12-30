@@ -1,24 +1,30 @@
 #!/bin/bash
 ###############################################################################
 # hAI.BackupServer - universelles Enroll-Script
-# Erkennt Docker-Container dieses Hosts, registriert den Host am Orchestrator
-# und richtet das Backup-Script samt Cronjob ein. Enthaelt KEINE Zugangsdaten.
+# Untersucht diesen Host (Docker-Container, Konfiguration, eigene Software,
+# Heimverzeichnisse, lokale Datenbanken), registriert ihn am Orchestrator und
+# richtet das Backup-Script samt Cronjob ein. Enthaelt KEINE Zugangsdaten.
 ###############################################################################
 set -euo pipefail
 
 ORCH_URL=@@ORCH_URL@@
 TARGET_DIR="${HAI_TARGET_DIR:-/opt/backup}"
 CRON_DIR="${HAI_CRON_DIR:-/etc/cron.d}"
+SCAN_ROOT="${HAI_SCAN_ROOT:-}"          # nur fuer Tests: Wurzel des untersuchten Dateisystems
+BIG_KB=$((5 * 1024 * 1024))            # ab 5 GB nicht automatisch empfehlen
 
 usage() {
   cat <<'EOF'
 Verwendung: sudo ./enroll.sh [Optionen]
 
   --help, -h          Diese Hilfe
-  --dry-run           Nur erkennen und anzeigen, nichts senden/installieren
-  --yes, -y           Alle Rueckfragen mit Standardwerten beantworten
+  --scan              Nur untersuchen und Bericht + Vorschlag anzeigen (sendet nichts)
+  --dry-run           Wie --scan, zusaetzlich die JSON-Nutzlast ausgeben
+  --yes, -y           Alle Rueckfragen mit den Empfehlungen beantworten
   --host-name NAME    Hostname statt "hostname -s" verwenden
-  --update-config     Bei erneutem Enroll die Container-Konfiguration auf dem Server ueberschreiben
+  --no-docker         Docker-Container nicht untersuchen
+  --no-scan           Nur Docker untersuchen (keine Pfade ausserhalb von Containern)
+  --update-config     Bei erneutem Enroll die Konfiguration auf dem Server ueberschreiben
   --run-now           Nach der Installation sofort einen Backup-Lauf starten
 
 Das Enroll-Token wird aus der Umgebungsvariable ENROLL_TOKEN gelesen oder
@@ -28,23 +34,29 @@ Das Script richtet KEINEN NAS-Mount ein - der Zielpfad muss bereits gemountet se
 EOF
 }
 
-YES=false; DRY=false; RUN_NOW=false; UPDATE_CFG=false; HOST_NAME_ARG=""
+YES=false; DRY=false; SHOW_JSON=false; RUN_NOW=false; UPDATE_CFG=false; HOST_NAME_ARG=""
+USE_DOCKER=true; USE_SCAN=true
 while [ $# -gt 0 ]; do
   case "$1" in
     --help|-h) usage; exit 0 ;;
     --yes|-y) YES=true ;;
-    --dry-run) DRY=true ;;
+    --scan) DRY=true ;;
+    --dry-run) DRY=true; SHOW_JSON=true ;;
     --run-now) RUN_NOW=true ;;
     --update-config) UPDATE_CFG=true ;;
+    --no-docker) USE_DOCKER=false ;;
+    --no-scan) USE_SCAN=false ;;
     --host-name) HOST_NAME_ARG="${2:-}"; shift ;;
     *) echo "Unbekannte Option: $1" >&2; usage >&2; exit 2 ;;
   esac
   shift
 done
+[ "$DRY" = "true" ] && YES=true
 
 die() { echo "FEHLER: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "Benoetigtes Programm fehlt: $1"; }
 json_escape() { printf '%s' "$1" | tr '\n\t\r' '   ' | tr -d '\000-\037' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+jarr() { local out="" x; for x in "$@"; do out="${out:+$out,}\"$(json_escape "$x")\""; done; printf '[%s]' "$out"; }
 ask() {  # ask "Frage" default(j|n)
   [ "$YES" = "true" ] && { [ "$2" = "j" ]; return; }
   local a; read -r -p "$1 [$( [ "$2" = "j" ] && echo J/n || echo j/N )] " a || true
@@ -57,44 +69,154 @@ forbidden() {
   esac
   return 1
 }
+size_kb() {
+  local k
+  k="$(timeout 30 du -skx "${SCAN_ROOT}$1" 2>/dev/null | cut -f1 | head -n1 || true)"
+  printf '%s' "$k" | grep -Eq '^[0-9]+$' || k=0
+  echo "$k"
+}
+human() { local k="${1:-0}"; if [ "$k" -ge 1048576 ]; then echo "$((k / 1048576)) GB"; elif [ "$k" -ge 1024 ]; then echo "$((k / 1024)) MB"; else echo "${k} KB"; fi; }
+active() { command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$1" 2>/dev/null; }
 
 [ "$DRY" = "true" ] || [ "${HAI_SKIP_ROOT_CHECK:-0}" = "1" ] || [ "$(id -u)" -eq 0 ] || die "Bitte als root ausfuehren (sudo)."
-for c in docker curl rsync gzip findmnt sha256sum; do need "$c"; done
+for c in curl rsync gzip findmnt sha256sum; do need "$c"; done
+if [ "$USE_DOCKER" = "true" ] && ! command -v docker >/dev/null 2>&1; then
+  echo "Hinweis: docker nicht gefunden - Host wird ohne Container gesichert."
+  USE_DOCKER=false
+fi
 
 HOST_NAME="${HOST_NAME_ARG:-$(hostname -s)}"
 printf '%s' "$HOST_NAME" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$' || die "Ungueltiger Hostname '${HOST_NAME}' (--host-name verwenden)."
 if [ -r /etc/machine-id ] && [ -s /etc/machine-id ]; then FPR_SRC="$(cat /etc/machine-id)"; else FPR_SRC="$HOST_NAME"; fi
 FPR="$(printf '%s' "$FPR_SRC" | sha256sum | cut -c1-32)"
+IP="$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^192\.168\.' | head -n1 || true)"
+[ -n "$IP" ] || IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+IP_SUFFIX="${IP##*.}"
+printf '%s' "$IP_SUFFIX" | grep -Eq '^[0-9]{1,3}$' || IP_SUFFIX=""
 
-echo "== Erkenne Container auf ${HOST_NAME} =="
-CJSON=""; DJSON=""
-while IFS= read -r name; do
-  [ -n "$name" ] || continue
-  if ! printf '%s' "$name" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$'; then echo "  uebersprungen (Name ungueltig): $name"; continue; fi
-  image="$(docker inspect --format '{{.Config.Image}}' "$name" 2>/dev/null || true)"
-  paths=(); PJSON=""
-  while IFS='|' read -r mtype msrc mdst; do
-    [ -n "${msrc:-}" ] || continue
-    case "$mtype" in bind|volume) ;; *) continue ;; esac
-    if forbidden "$msrc"; then echo "    ausgeschlossen (sensibel): $msrc"; continue; fi
-    [ -d "$msrc" ] || { echo "    ausgeschlossen (kein Verzeichnis): $msrc"; continue; }
-    paths+=("$msrc")
-    PJSON="${PJSON:+$PJSON,}\"$(json_escape "$msrc")\""
-  done < <(docker inspect --format '{{range .Mounts}}{{.Type}}|{{.Source}}|{{.Destination}}{{"\n"}}{{end}}' "$name" 2>/dev/null)
-  echo "- ${name}  (${image:-?}) Pfade: ${paths[*]:-keine}"
-  if ask "  Container ${name} sichern?" j; then
-    CJSON="${CJSON:+$CJSON,}{\"name\":\"$(json_escape "$name")\",\"volume_paths\":[${PJSON}]}"
-    case "$image" in *postgres*)
-      if ask "  ${name} ist PostgreSQL - zusaetzlich per pg_dumpall sichern?" j; then
-        DJSON="${DJSON:+$DJSON,}{\"name\":\"$(json_escape "$name")\",\"db_user\":\"postgres\"}"
-      fi ;;
+CJSON=""; DJSON=""; PJSON_ALL=""; IJSON=""; NATIVE=()
+COVERED=()     # bereits ueber Container gesicherte Pfade
+REPORT=()
+
+# ---------------------------------------------------------------- Docker --
+if [ "$USE_DOCKER" = "true" ]; then
+  echo "== Erkenne Container auf ${HOST_NAME} =="
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    if ! printf '%s' "$name" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$'; then echo "  uebersprungen (Name ungueltig): $name"; continue; fi
+    image="$(docker inspect --format '{{.Config.Image}}' "$name" 2>/dev/null || true)"
+    digests="$(docker image inspect --format '{{len .RepoDigests}}' "$image" 2>/dev/null || echo 0)"
+    save_image=true; [ "${digests:-0}" != "0" ] && save_image=false      # aus Registry ladbar -> kein Image-Export
+    paths=(); PJSON=""; ex=(); md=(); kn=()
+    while IFS='|' read -r mtype msrc mdst; do
+      [ -n "${msrc:-}" ] || continue
+      case "$mtype" in bind|volume) ;; *) continue ;; esac
+      if forbidden "$msrc"; then echo "    ausgeschlossen (sensibel): $msrc"; continue; fi
+      [ -d "$msrc" ] || { echo "    ausgeschlossen (kein Verzeichnis): $msrc"; continue; }
+      case "$image" in
+        *fhem*) case "$msrc" in *[Bb][Aa][Cc][Kk][Uu][Pp]*)
+          # FHEM-eigene Backup-Tars: nur die 2 neuesten als Zusatzpfad sichern
+          PJSON_ALL="${PJSON_ALL:+$PJSON_ALL,}{\"path\":\"$(json_escape "$msrc")\",\"keep_newest\":[\"./:2\"]}"
+          REPORT+=("$msrc|dienst|$(size_kb "$msrc")|j|FHEM-Backups, nur die 2 neuesten")
+          COVERED+=("$msrc"); continue ;; esac ;;
+      esac
+      paths+=("$msrc"); COVERED+=("$msrc")
+      PJSON="${PJSON:+$PJSON,}\"$(json_escape "$msrc")\""
+    done < <(docker inspect --format '{{range .Mounts}}{{.Type}}|{{.Source}}|{{.Destination}}{{"\n"}}{{end}}' "$name" 2>/dev/null)
+    case "$image" in
+      *pihole*) ex+=("listsCache/" "pihole-FTL.db") ;;
+      *fhempy*) ;;
+      *fhem*) md+=("log/:90") ;;
     esac
-  fi
-done < <(docker ps -a --format '{{.Names}}')
+    echo "- ${name}  (${image:-?}) Pfade: ${paths[*]:-keine}  Image sichern: ${save_image}"
+    if ask "  Container ${name} sichern?" j; then
+      CJSON="${CJSON:+$CJSON,}{\"name\":\"$(json_escape "$name")\",\"volume_paths\":[${PJSON}],\"save_image\":${save_image},\"excludes\":$(jarr "${ex[@]}"),\"max_days\":$(jarr "${md[@]}"),\"keep_newest\":$(jarr "${kn[@]}")}"
+      case "$image" in *postgres*)
+        if ask "  ${name} ist PostgreSQL - zusaetzlich per pg_dumpall sichern?" j; then
+          DJSON="${DJSON:+$DJSON,}{\"name\":\"$(json_escape "$name")\",\"db_user\":\"postgres\"}"
+        fi ;;
+      esac
+    fi
+  done < <(docker ps -a --format '{{.Names}}')
+fi
 
-PAYLOAD="{\"host_name\":\"$(json_escape "$HOST_NAME")\",\"fingerprint\":\"${FPR}\",\"update_config\":${UPDATE_CFG},\"containers\":[${CJSON}],\"db_containers\":[${DJSON}]}"
+# ------------------------------------------------------------ Host-Scan --
+covered() { local p="$1" c; for c in "${COVERED[@]:-}"; do [ -n "$c" ] && case "$p/" in "$c"/*) return 0 ;; esac; done; return 1; }
+add_item() {  # add_item PFAD ART EMPFOHLEN(j|n) HINWEIS
+  local p="$1" kind="$2" rec="$3" note="$4" kb
+  [ -e "${SCAN_ROOT}${p}" ] || return 0
+  covered "$p" && return 0
+  kb="$(size_kb "$p")"; kb="${kb:-0}"
+  if [ "$rec" = "j" ] && [ "$kb" -gt "$BIG_KB" ]; then rec="n"; note="${note:+$note, }gross - bitte pruefen"; fi
+  REPORT+=("$p|$kind|$kb|$rec|$note")
+  return 0
+}
+default_rules() {  # Regeln je Pfad (JSON-Teil ohne Klammern)
+  case "$1" in
+    /etc)
+      if [ -d "${SCAN_ROOT}/etc/pihole" ]; then printf '"excludes":["pihole/listsCache/","pihole/pihole-FTL.db"]'; fi ;;
+    /root|/home/*)
+      printf '"excludes":[".cache/","node_modules/",".npm/","__pycache__/",".local/share/Trash/"]' ;;
+    /opt/fhem|*/fhem)
+      printf '"max_days":["log/:90"]' ;;
+  esac
+}
+
+if [ "$USE_SCAN" = "true" ]; then
+  echo "== Untersuche Host ${HOST_NAME} =="
+  add_item /etc system j "Systemkonfiguration (fstab, Netz, Dienste, Samba, Cron)"
+  add_item /root home j "Heimverzeichnis root (ohne Caches)"
+  for d in "${SCAN_ROOT}"/home/*/; do [ -d "$d" ] || continue; d="${d%/}"; add_item "${d#"$SCAN_ROOT"}" home j "Heimverzeichnis (ohne Caches)"; done
+  for d in "${SCAN_ROOT}"/opt/*/; do
+    [ -d "$d" ] || continue; d="${d%/}"; b="${d##*/}"
+    case "$b" in containerd|docker|backup|hostedtoolcache|az|microsoft|google|pipx|actionarchivecache|runner*) continue ;; esac
+    add_item "${d#"$SCAN_ROOT"}" opt j "Eigene Software/Daten unter /opt"
+  done
+  for d in "${SCAN_ROOT}"/srv/*/; do [ -d "$d" ] || continue; d="${d%/}"; add_item "${d#"$SCAN_ROOT"}" srv j "Daten unter /srv"; done
+  for d in /usr/local/bin /usr/local/sbin /usr/local/etc; do
+    [ -n "$(ls -A "${SCAN_ROOT}${d}" 2>/dev/null)" ] && add_item "$d" local j "Selbst installierte Programme"
+  done
+  add_item /var/www web j "Webseiten"
+  add_item /var/spool/cron/crontabs system j "Crontabs der Benutzer"
+  add_item /var/lib/tailscale dienst j "Tailscale-Zustand"
+  for u in "${SCAN_ROOT}"/etc/systemd/system/*.service; do
+    [ -f "$u" ] && [ ! -L "$u" ] || continue
+    wd="$(sed -n 's/^WorkingDirectory=-\{0,1\}//p' "$u" | head -n1)"
+    case "$wd" in ""|/|/root|/home|/tmp*|/var|/usr*) continue ;; esac
+    add_item "$wd" dienst j "Arbeitsordner von ${u##*/}"
+  done
+  if active mariadb || active mysql; then NATIVE+=("mariadb"); echo "- Lokale MariaDB/MySQL gefunden -> Dump vorgeschlagen"; fi
+  if active postgresql || { command -v systemctl >/dev/null 2>&1 \
+       && systemctl list-units --type=service --state=running --no-legend 'postgresql@*' 2>/dev/null | grep -q .; }; then
+    NATIVE+=("postgres"); echo "- Lokales PostgreSQL gefunden -> Dump vorgeschlagen"
+  fi
+fi
+
+# ------------------------------------------------------ Auswahl / Bericht --
+if [ "${#REPORT[@]}" -gt 0 ]; then
+  echo "== Vorschlag fuer Pfade ausserhalb von Containern =="
+  printf '  %-45s %-8s %10s  %s\n' "PFAD" "ART" "GROESSE" "HINWEIS"
+fi
+for r in "${REPORT[@]:-}"; do
+  [ -n "$r" ] || continue
+  IFS='|' read -r p kind kb rec note <<<"$r"
+  printf '  %-45s %-8s %10s  %s%s\n' "$p" "$kind" "$(human "$kb")" "$note" "$( [ "$rec" = "j" ] && echo ' [empfohlen]' )"
+  IJSON="${IJSON:+$IJSON,}{\"path\":\"$(json_escape "$p")\",\"kind\":\"${kind}\",\"size_kb\":${kb:-0},\"recommended\":$( [ "$rec" = "j" ] && echo true || echo false ),\"note\":\"$(json_escape "$note")\"}"
+  case ",${PJSON_ALL}," in *"\"path\":\"$(json_escape "$p")\""*) continue ;; esac
+  if ask "  ${p} sichern?" "$rec"; then
+    rules="$(default_rules "$p")"
+    PJSON_ALL="${PJSON_ALL:+$PJSON_ALL,}{\"path\":\"$(json_escape "$p")\"${rules:+,$rules}}"
+  fi
+done
+NJSON="$(jarr "${NATIVE[@]}")"
+[ "${#NATIVE[@]}" -eq 0 ] && NJSON="[]"
+
+PAYLOAD="{\"host_name\":\"$(json_escape "$HOST_NAME")\",\"fingerprint\":\"${FPR}\",\"ip_suffix\":\"${IP_SUFFIX}\",\"update_config\":${UPDATE_CFG},\"containers\":[${CJSON}],\"db_containers\":[${DJSON}],\"extra_paths\":[${PJSON_ALL}],\"native_dbs\":${NJSON},\"inventory\":[${IJSON}]}"
 if [ "$DRY" = "true" ]; then
-  echo "== Trockenlauf - wuerde senden an ${ORCH_URL}/api/enroll =="; echo "$PAYLOAD"; exit 0
+  echo "== Nur Untersuchung - nichts gesendet. Ziel waere ${ORCH_URL}/api/enroll =="
+  [ -n "$IP_SUFFIX" ] && echo "Zielordner auf dem NAS: ${HOST_NAME}_${IP_SUFFIX}"
+  [ "$SHOW_JSON" = "true" ] && echo "$PAYLOAD"
+  exit 0
 fi
 [ "$YES" = "true" ] || ask "Host jetzt am Orchestrator registrieren und Backup einrichten?" j || { echo "Abgebrochen."; exit 0; }
 
@@ -126,4 +248,6 @@ printf '%s root %s >> /var/log/backup_%s.log 2>&1\n' "$CRON_SCHEDULE" "$SCRIPT" 
 chmod 644 "${CRON_DIR}/hai-backup-${HOST_ID}"
 echo "== Fertig: Host-ID ${HOST_ID}, Script ${SCRIPT}, Zeitplan '${CRON_SCHEDULE}' =="
 echo "Pruefen Sie, dass ${HOST_NAME} das NAS unter dem konfigurierten Pfad gemountet hat."
+echo "Alte Backup-Cronjobs dieses Hosts (z. B. full_backup_*.sh in der Crontab) bitte erst nach dem ersten erfolgreichen Lauf entfernen."
 if [ "$RUN_NOW" = "true" ]; then "$SCRIPT"; else echo "Erster Lauf: sudo ${SCRIPT}"; fi
+

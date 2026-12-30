@@ -142,7 +142,68 @@ def test_legacy_hosts_keep_old_yaml_format(svc):
     assert c == {"name": "web", "volume_source_path": "/srv/web"}
 
 
+def test_extra_path_and_rule_validation():
+    for ok in ["/etc", "/root", "/home/highfish", "/opt/fhem", "/var/www", "/etc/highfish-ki"]:
+        assert v.extra_path(ok) == ok
+    for bad in ["/", "/proc/x", "/var", "/var/lib/docker/volumes/x", "/tmp/x", "/run/x", "rel", "/a/../etc", "/mnt"]:
+        with pytest.raises(v.ValidationError):
+            v.extra_path(bad)
+    assert v.exclude("listsCache/") == "listsCache/" and v.exclude("pihole-FTL.db")
+    for bad in ["--delete", "/abs", "../x", "a\nb", ""]:
+        with pytest.raises(v.ValidationError):
+            v.exclude(bad)
+    assert v.subdir_days("log/:90") == ("log/", 90) and v.subdir_keep("./:2") == ("./", 2)
+    for bad in ["log/:0", "log/:x", "*/:3", "../:3"]:
+        with pytest.raises(v.ValidationError):
+            v.subdir_days(bad)
+
+
+def test_form_parsing_roundtrip(svc):
+    cs = svc.parse_containers("pihole;/opt/pihole/etc;!listsCache/;!pihole-FTL.db;-image\nfhem;/opt/fhem;~log/:90")
+    assert cs[0].volume_paths == ["/opt/pihole/etc"] and cs[0].rules.excludes == ["listsCache/", "pihole-FTL.db"]
+    assert cs[0].save_image is False and cs[1].rules.max_days == [("log/", 90)]
+    ps = svc.parse_extra_paths("/etc\n/home/BACKUP/FHEMBackup;#./:2\n\n")
+    assert [p.path for p in ps] == ["/etc", "/home/BACKUP/FHEMBackup"] and ps[1].rules.keep_newest == [("./", 2)]
+    with pytest.raises(v.ValidationError):
+        svc.parse_extra_paths("/etc;kaputt")
+    h = svc.host("5")
+    h.containers, h.extra_paths, h.native_dbs = cs, ps, ["mariadb"]
+    h.cron_schedule, h.dest_name = "15 3 * * *", "highfish5_5"
+    svc.save_host(h, "t")
+    h2 = svc.host("5")
+    assert svc.format_containers(h2).splitlines()[0] == "pihole;/opt/pihole/etc;!listsCache/;!pihole-FTL.db;-image"
+    assert svc.format_extra_paths(h2) == "/etc\n/home/BACKUP/FHEMBackup;#./:2"
+    assert h2.native_dbs == ["mariadb"] and h2.cron_schedule == "15 3 * * *" and h2.dest_name == "highfish5_5"
+    with pytest.raises(v.ValidationError):
+        h2.native_dbs = ["oracle"]
+        h2.validate()
+
+
+def test_enroll_with_scan_and_apply_inventory(svc):
+    payload = {"host_name": "linuxhost", "fingerprint": "d" * 32, "ip_suffix": "28",
+               "extra_paths": [{"path": "/etc"}, {"path": "/root", "excludes": [".cache/"]}, {"path": "/proc"}],
+               "native_dbs": ["mariadb", "oracle"],
+               "inventory": [{"path": "/etc", "kind": "system", "size_kb": 900, "recommended": True},
+                             {"path": "/opt/app", "kind": "opt", "size_kb": "12", "note": "x\x07y"},
+                             {"path": "/proc", "kind": "system"}, "kaputt"]}
+    r = svc.enroll(payload)
+    h = svc.host(r["host_id"])
+    assert [p.path for p in h.extra_paths] == ["/etc", "/root"] and h.extra_paths[1].rules.excludes == [".cache/"]
+    assert h.native_dbs == ["mariadb"] and h.dest_name == "linuxhost_28" and not h.uses_docker
+    assert [i["path"] for i in h.inventory] == ["/etc", "/opt/app"] and h.inventory[1]["note"] == "xy"
+    assert "/proc" in r["rejected_paths"] and "oracle" in r["rejected_paths"]
+    svc.apply_inventory(r["host_id"], ["/opt/app", "/etc", "/nicht/im/inventar"], "t")
+    assert sorted(p.path for p in svc.host(r["host_id"]).extra_paths) == ["/etc", "/opt/app", "/root"]
+    svc.apply_inventory(r["host_id"], ["/opt/app"], "t")             # /etc abgewaehlt, /root (manuell) bleibt
+    assert sorted(p.path for p in svc.host(r["host_id"]).extra_paths) == ["/opt/app", "/root"]
+    # Neues Inventar ueberschreibt nicht die Konfiguration
+    svc.enroll(dict(payload, inventory=[{"path": "/srv/neu", "kind": "srv"}]))
+    h = svc.host(r["host_id"])
+    assert [i["path"] for i in h.inventory] == ["/srv/neu"] and sorted(p.path for p in h.extra_paths) == ["/opt/app", "/root"]
+
+
 def test_old_hosts_yml_without_new_fields_loads(svc):
     h = svc.host("5")
     assert h.host_token and h.created_at and not h.monitoring_paused
     assert h.containers[0].all_paths() == ["/srv/web"]
+

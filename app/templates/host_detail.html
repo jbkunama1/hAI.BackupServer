@@ -6,6 +6,8 @@
 <div class="card">
   <p>Container: {% for c in host.containers %}<code class="inline">{{ c.name }}</code>{% if c.all_paths() %} ({{ c.all_paths()|join(', ') }}){% endif %}; {% else %}<span class="muted">keine</span>{% endfor %}</p>
   <p>DB: {% for d in host.db_containers %}<code class="inline">{{ d.name }}</code> ({{ d.db_user }}); {% else %}<span class="muted">keine</span>{% endfor %}</p>
+  <p>Zusatzpfade: {% for p in host.extra_paths %}<code class="inline">{{ p.path }}</code>{% if p.rules.tokens() %} ({{ p.rules.tokens()|join(' ') }}){% endif %}; {% else %}<span class="muted">keine</span>{% endfor %}</p>
+  <p>Lokale Datenbanken: {{ host.native_dbs|join(', ') if host.native_dbs else '–' }} · Ziel: <code class="inline">{{ host.dest_name or host.host_name }}</code> · Zeitplan: <code class="inline">{{ host.cron_schedule or 'Standard' }}</code></p>
   <p>Letzter erfolgreicher Lauf: {{ info.last_success_at|fmt_ts }} · Erwartet alle {{ info.interval_hours|round(1) }} h</p>
   <div class="row">
     <a class="btn secondary" href="/hosts/{{ host.host_id }}/edit">Bearbeiten</a>
@@ -20,6 +22,18 @@
 less bootstrap.sh
 sudo bash bootstrap.sh --run-now</pre>
 <p class="muted">Das Passwort wird interaktiv abgefragt. Das Bootstrap-Script enthält nur das host-spezifische Token.</p></div>
+{% if host.inventory %}
+<div class="card"><h3>Inventar vom {{ host.inventory_at|fmt_ts }}</h3>
+<p class="muted">Ergebnis von <code class="inline">enroll.sh --scan</code>. Angehakte Pfade werden als Zusatzpfade gesichert; Regeln pflegst du danach unter „Bearbeiten“.</p>
+<form method="post" action="/hosts/{{ host.host_id }}/inventory"><input type="hidden" name="csrf" value="{{ csrf }}">
+{% set active = host.extra_paths|map(attribute='path')|list %}
+<div class="tablewrap"><table><thead><tr><th></th><th>Pfad</th><th>Art</th><th>Größe</th><th>Hinweis</th></tr></thead><tbody>
+{% for it in host.inventory %}<tr><td><input type="checkbox" name="path" value="{{ it.path }}"{% if it.path in active %} checked{% endif %}></td>
+<td><code class="inline">{{ it.path }}</code>{% if it.recommended %} <span class="pill ok">empfohlen</span>{% endif %}</td>
+<td>{{ it.kind }}</td><td>{{ (it.size_kb * 1024)|human_size }}</td><td class="wrap">{{ it.note }}</td></tr>{% endfor %}
+</tbody></table></div>
+<button class="btn" type="submit">Auswahl übernehmen</button></form></div>
+{% endif %}
 <h3>Letzte Läufe</h3>
 <div class="tablewrap"><table><thead><tr><th>Zeit</th><th>Status</th><th>Dauer</th><th>Größe</th><th>Meldung</th></tr></thead><tbody>
 {% for r in runs %}<tr><td>{{ r.first_seen_at|fmt_ts }}</td><td><span class="pill {{ {'ok':'ok','warning':'warn','error':'err','running':'info'}.get(r.status,'muted') }}">{{ r.status|upper }}</span></td>
@@ -31,3 +45,4 @@ sudo bash bootstrap.sh --run-now</pre>
 <label>Zur Bestätigung die Host-ID <strong>{{ host.host_id }}</strong> eingeben<input name="confirm" autocomplete="off" required></label>
 <button class="btn danger" type="submit">Endgültig entfernen</button></form></div>
 {% endblock %}
+

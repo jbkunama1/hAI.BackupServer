@@ -9,7 +9,7 @@ import confstore as cs
 import monitor
 import script_generator as sg
 import validation as v
-from models import ContainerConfig, DbContainerConfig, HostConfig
+from models import ContainerConfig, DbContainerConfig, HostConfig, PathConfig, Rules
 from store import Store, now_iso, parse_iso
 
 REPORT_STATUS = {"running", "ok", "warning", "error"}
@@ -74,9 +74,40 @@ class Service:
             if not line:
                 continue
             parts = [p.strip() for p in line.split(";")]
-            paths = [p for p in parts[1:] if p]
-            out.append(ContainerConfig(name=parts[0], volume_paths=paths))
+            c = ContainerConfig(name=parts[0])
+            for p in parts[1:]:
+                if not p:
+                    continue
+                if p == "-image":
+                    c.save_image = False
+                elif not c.rules.add_token(p):
+                    c.volume_paths.append(p)
+            out.append(c)
         return out
+
+    @staticmethod
+    def parse_extra_paths(raw: str) -> List[PathConfig]:
+        """Eine Zeile pro Pfad: /pfad;!ausschluss;~log/:90;#FHEMBackup/:2"""
+        out = []
+        for line in (raw or "").splitlines():
+            parts = [p.strip() for p in line.strip().split(";") if p.strip()]
+            if not parts:
+                continue
+            pc = PathConfig(path=parts[0])
+            for tok in parts[1:]:
+                if not pc.rules.add_token(tok):
+                    raise v.ValidationError(f"Unbekannte Regel '{tok[:40]}' (erlaubt: !muster, ~ordner/:tage, #ordner/:anzahl)")
+            out.append(pc)
+        return out
+
+    @staticmethod
+    def format_containers(host: HostConfig) -> str:
+        return "\n".join(";".join([c.name, *c.all_paths(), *c.rules.tokens(), *([] if c.save_image else ["-image"])])
+                         for c in host.containers)
+
+    @staticmethod
+    def format_extra_paths(host: HostConfig) -> str:
+        return "\n".join(";".join([p.path, *p.rules.tokens()]) for p in host.extra_paths)
 
     @staticmethod
     def parse_db_containers(raw: str) -> List[DbContainerConfig]:
@@ -98,6 +129,7 @@ class Service:
             if exists:   # Server-verwaltete Felder behalten
                 host.host_token, host.fingerprint = exists.host_token, exists.fingerprint
                 host.created_at, host.monitoring_paused = exists.created_at, exists.monitoring_paused
+                host.inventory, host.inventory_at = exists.inventory, exists.inventory_at
             cs.upsert_host(cfg, host)
         self.config.update(fn)
         self.store.audit(actor, "host_save", host.host_id)
@@ -146,12 +178,38 @@ class Service:
                         paths.append(v.path(p))
                     except v.ValidationError:
                         rejected.append(str(p)[:200])
-                containers.append(ContainerConfig(name=v.container_name(c.get("name")), volume_paths=paths))
+                try:
+                    rules = Rules.from_dict(c)
+                except v.ValidationError:
+                    rules = Rules()
+                    rejected.append(f"Regeln {c.get('name')}"[:200])
+                containers.append(ContainerConfig(name=v.container_name(c.get("name")), volume_paths=paths,
+                                                  rules=rules, save_image=bool(c.get("save_image", True))))
             except (v.ValidationError, AttributeError):
                 rejected.append(str(c)[:200])
         dbs = []
         for d in payload.get("db_containers") or []:
             dbs.append(DbContainerConfig(name=v.container_name(d.get("name")), db_user=v.db_user(d.get("db_user") or "postgres")))
+        extra = []
+        for p in payload.get("extra_paths") or []:
+            try:
+                pc = PathConfig.from_dict(p)
+                pc.path = v.extra_path(pc.path)
+                if pc.path not in {e.path for e in extra}:
+                    extra.append(pc)
+            except (v.ValidationError, AttributeError, KeyError, TypeError):
+                rejected.append(str(p.get("path", p) if isinstance(p, dict) else p)[:200])
+        natives = []
+        for k in payload.get("native_dbs") or []:
+            try:
+                natives.append(v.native_db(k))
+            except v.ValidationError:
+                rejected.append(str(k)[:50])
+        inventory = self.clean_inventory(payload.get("inventory") or [])
+        dest = ""
+        ip = str(payload.get("ip_suffix", "")).strip()
+        if ip.isdigit() and 0 < int(ip) < 255:
+            dest = v.host_name(f"{name}_{int(ip)}")
         mon_nas = self.cfg().get("nas_mount_default", "highfishNAS25")
 
         def fn(cfg):
@@ -159,12 +217,18 @@ class Service:
             for h in hosts:
                 if h.get("fingerprint") == fpr:
                     changed = False
+                    if inventory:
+                        h["inventory"], h["inventory_at"] = inventory, now_iso()
                     if update_config:
                         h["host_name"] = name
                         h["containers"] = [c.to_dict() for c in containers]
                         h["db_containers"] = [{"name": d.name, "db_user": d.db_user} for d in dbs]
+                        h["extra_paths"] = [p.to_dict() for p in extra]
+                        h["native_dbs"] = natives
+                        if dest and not h.get("dest_name"):
+                            h["dest_name"] = dest
                         changed = True
-                    return h["host_id"], h["host_token"], False, changed
+                    return h["host_id"], h["host_token"], False, changed, h.get("cron_schedule") or ""
             taken = {str(h.get("host_id")) for h in hosts}
             base, hid, n = v.slug(name), v.slug(name), 2
             while hid in taken:
@@ -172,13 +236,52 @@ class Service:
                 n += 1
             token = secrets.token_urlsafe(24)
             host = HostConfig(host_name=name, host_id=hid, nas_mount=mon_nas, containers=containers,
-                              db_containers=dbs, host_token=token, fingerprint=fpr, created_at=now_iso())
+                              db_containers=dbs, extra_paths=extra, native_dbs=natives, dest_name=dest,
+                              host_token=token, fingerprint=fpr, created_at=now_iso(),
+                              inventory=inventory, inventory_at=now_iso() if inventory else "")
             hosts.append(host.validate().to_dict())
-            return hid, token, True, True
-        hid, token, created, changed = self.config.update(fn)
+            return hid, token, True, True, ""
+        hid, token, created, changed, own_cron = self.config.update(fn)
         self.store.audit("enroll", "host_enroll", hid, f"created={created} config_updated={changed} rejected={len(rejected)}")
         return {"host_id": hid, "host_token": token, "created": created, "config_updated": changed,
-                "cron_schedule": self.cron_schedule, "rejected_paths": rejected}
+                "cron_schedule": own_cron or self.cron_schedule, "rejected_paths": rejected}
+
+    @staticmethod
+    def clean_inventory(items) -> List[dict]:
+        """Scan-Ergebnis eines Hosts: nur gueltige Pfade, begrenzte Felder, max. 300 Eintraege."""
+        out, seen = [], set()
+        for it in list(items)[:300]:
+            try:
+                path = v.extra_path(str(it.get("path", "")))
+            except (v.ValidationError, AttributeError):
+                continue
+            if path in seen:
+                continue
+            seen.add(path)
+            kind = str(it.get("kind", "sonstiges"))
+            note = str(it.get("note", ""))[:120]
+            out.append({
+                "path": path,
+                "kind": kind if kind in v.INVENTORY_KINDS else "sonstiges",
+                "size_kb": int(v.number(it.get("size_kb"), "Groesse", 0, 10 ** 12, 0) or 0),
+                "recommended": bool(it.get("recommended", False)),
+                "note": "".join(ch for ch in note if ch.isprintable()),
+            })
+        return out
+
+    def apply_inventory(self, host_id: str, selected: List[str], actor: str) -> HostConfig:
+        """Uebernimmt angehakte Inventar-Pfade als Zusatzpfade; vorhandene Regeln bleiben erhalten."""
+        host = self.host(host_id)
+        known = {it["path"] for it in host.inventory}
+        chosen = [v.extra_path(p) for p in selected if p in known]
+        existing = {p.path: p for p in host.extra_paths}
+        keep = [p for p in host.extra_paths if p.path not in known]     # manuell angelegte Pfade bleiben
+        for p in chosen:
+            keep.append(existing.get(p) or PathConfig(path=p))
+        host.extra_paths = keep
+        self.save_host(host, actor)
+        self.store.audit(actor, "inventory_apply", host_id, f"{len(chosen)} Pfade")
+        return self.host(host_id)
 
     # ---- Monitoring ------------------------------------------------------
     @staticmethod
@@ -242,3 +345,4 @@ class Service:
         st["attention"] = [h for h in st["hosts"] if h["state"] in ("error", "overdue", "no_report", "unknown", "warning")]
         st["hours"] = hours
         return st
+

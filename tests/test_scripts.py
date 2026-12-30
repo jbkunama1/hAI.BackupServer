@@ -59,7 +59,9 @@ def env(tmp_path):
     logs.mkdir()
     data = tmp_path / "datadir"
     data.mkdir()
+    (tmp_path / "root").mkdir()
     e = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}", FAKE_LOG_DIR=str(logs), FAKE_DATA_DIR=str(data),
+             HAI_SCAN_ROOT=str(tmp_path / "root"),
              HAI_STATE_DIR=str(tmp_path / "state"), HAI_LOGFILE=str(tmp_path / "backup.log"),
              HAI_TARGET_DIR=str(tmp_path / "opt"), HAI_CRON_DIR=str(tmp_path / "cron"), HAI_SKIP_ROOT_CHECK="1")
     return e, tmp_path
@@ -121,7 +123,8 @@ def test_clean_run_reports_ok_and_creates_backup(svc, env):
     reps = reports(tmp)
     assert [x["status"] for x in reps] == ["running", "ok"] and reps[0]["run_id"] == reps[1]["run_id"]
     nas = Path(svc.cfg()["nas_base_path"]) / "highfish5" / "current"
-    assert (nas / "web_image_").parent.exists() and list(nas.glob("web_image_*.tar.gz"))
+    assert (nas / "web_image.tar.gz").exists() and (nas / "web_image.txt").exists()
+    assert (nas / "system" / "system.txt").exists()
     assert not list((tmp / "state" / "5" / "spool").glob("*.json"))   # Spool nach Zustellung leer
 
 
@@ -216,9 +219,89 @@ def test_enroll_full_flow(svc, env):
     assert r.returncode == 1 and "Enrollment fehlgeschlagen" in r.stderr
 
 
+def test_linux_paths_with_rules_real_rsync(svc, env, monkeypatch):
+    """Host ohne Container: Zusatzpfade mit Ausschluss, Altersgrenze und 'nur die N neuesten' (echtes rsync)."""
+    import shutil
+    import time
+    import validation
+    if not shutil.which("rsync", path=os.defpath + ":/usr/bin"):
+        pytest.skip("rsync nicht installiert")
+    monkeypatch.setattr(validation, "EXTRA_FORBIDDEN_TOP", {"proc", "sys", "dev", "run"})   # tmp_path liegt unter /tmp
+    e, tmp = env
+    (tmp / "bin" / "rsync").unlink()                                   # echtes rsync verwenden
+    src, bk = tmp / "src", tmp / "bk"
+    for f in ["keep.txt", "listsCache/big.domains", "pihole-FTL.db", "log/old.log", "log/new.log", "we[i]rd*.txt"]:
+        (src / f).parent.mkdir(parents=True, exist_ok=True)
+        (src / f).write_text(f)
+    old = time.time() - 200 * 86400
+    os.utime(src / "log" / "old.log", (old, old))
+    bk.mkdir()
+    for i, n in enumerate(["a.tar.gz", "b.tar.gz", "c.tar.gz"]):
+        (bk / n).write_text(n)
+        os.utime(bk / n, (old + i * 1000, old + i * 1000))
+    svc.config.update(lambda cfg: cfg["hosts"][0].update({"containers": [], "db_containers": [], "extra_paths": [
+        {"path": str(src), "excludes": ["listsCache/", "pihole-FTL.db"], "max_days": ["log/:90"]},
+        {"path": str(bk), "keep_newest": ["./:2"]}]}))
+    p = tmp / "b.sh"
+    text = svc.render_script("5")
+    assert "command -v docker >/dev/null 2>&1 || fatal" not in text
+    p.write_text(text)
+    r = subprocess.run(["bash", str(p)], env=e, capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert reports(tmp)[-1]["status"] == "ok", reports(tmp)[-1]
+    cur = Path(svc.cfg()["nas_base_path"]) / "highfish5" / "current"
+    d = cur / ("files" + str(src))
+    assert (d / "keep.txt").exists() and (d / "log" / "new.log").exists() and (d / "we[i]rd*.txt").exists()
+    assert not (d / "listsCache").exists() and not (d / "pihole-FTL.db").exists() and not (d / "log" / "old.log").exists()
+    b = cur / ("files" + str(bk))
+    assert sorted(x.name for x in b.iterdir()) == ["b.tar.gz", "c.tar.gz"]
+    # Bereits im Ziel liegende, jetzt ausgeschlossene Dateien werden entfernt
+    (d / "listsCache").mkdir()
+    (d / "listsCache" / "stale").write_text("x")
+    r = subprocess.run(["bash", str(p)], env=e, capture_output=True, text=True)
+    assert r.returncode == 0 and not (d / "listsCache").exists()
+    assert str(src) in (cur / "paths_map.txt").read_text()
+
+
+def make_root(root):
+    files = {"etc/hostname": "h", "etc/pihole/pihole.toml": "x", "opt/myapp/app.conf": "x", "opt/containerd/x": "x",
+             "home/u/.bashrc": "x", "home/u/.cache/big": "x", "usr/local/bin/tool": "x", "srv/mysvc/data": "x",
+             "etc/systemd/system/my.service": "[Service]\nWorkingDirectory=/srv/mysvc\nExecStart=/bin/true\n"}
+    for f, c in files.items():
+        (root / f).parent.mkdir(parents=True, exist_ok=True)
+        (root / f).write_text(c)
+
+
+def test_enroll_scan_suggests_host_paths(svc, env):
+    e, tmp = env
+    make_root(tmp / "root")
+    s = tmp / "enroll.sh"
+    s.write_text(svc.render_enroll())
+    r = subprocess.run(["bash", str(s), "--dry-run", "--host-name", "testhost"], env=e, capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    payload = json.loads([l for l in r.stdout.splitlines() if l.startswith("{")][0])
+    paths = {p["path"]: p for p in payload["extra_paths"]}
+    assert {"/etc", "/opt/myapp", "/home/u", "/usr/local/bin", "/srv/mysvc"} <= set(paths)
+    assert "/opt/containerd" not in paths and "/root" not in paths
+    assert "pihole/listsCache/" in paths["/etc"]["excludes"] and ".cache/" in paths["/home/u"]["excludes"]
+    inv = [i["path"] for i in payload["inventory"]]
+    assert "/etc" in inv and all(i["recommended"] in (True, False) for i in payload["inventory"])
+    assert [c["name"] for c in payload["containers"]] == ["web", "db"]
+    assert "Vorschlag" in r.stdout and "empfohlen" in r.stdout
+    # Server nimmt die Nutzlast an
+    res = svc.enroll(payload)
+    h = svc.host(res["host_id"])
+    assert "/etc" in [p.path for p in h.extra_paths] and h.inventory
+    # --scan zeigt nur den Bericht, --no-docker laesst Container weg
+    r = subprocess.run(["bash", str(s), "--scan", "--no-docker", "--host-name", "testhost"], env=e, capture_output=True, text=True)
+    assert r.returncode == 0 and not [l for l in r.stdout.splitlines() if l.startswith("{")]
+    assert "Erkenne Container" not in r.stdout
+
+
 def test_enroll_help_and_unknown_option(svc, env):
     e, tmp = env
     s = tmp / "enroll.sh"
     s.write_text(svc.render_enroll())
     assert subprocess.run(["bash", str(s), "--help"], env=e, capture_output=True, text=True).returncode == 0
     assert subprocess.run(["bash", str(s), "--bogus"], env=e, capture_output=True, text=True).returncode == 2
+
