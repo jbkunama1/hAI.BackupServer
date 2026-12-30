@@ -144,6 +144,8 @@ class HostConfig:
     auto_update: bool = False
     inventory: List[dict] = field(default_factory=list)
     inventory_at: str = ""
+    auto_add_containers: bool = False            # neue Container beim Nachscannen automatisch sichern
+    known_containers: List[str] = field(default_factory=list)   # schon gesehene Container (auch abgewaehlte)
 
     @property
     def uses_docker(self) -> bool:
@@ -175,6 +177,10 @@ class HostConfig:
         if self.inventory:
             d["inventory"] = list(self.inventory)
             d["inventory_at"] = self.inventory_at
+        if self.auto_add_containers:
+            d["auto_add_containers"] = True
+        if self.known_containers:
+            d["known_containers"] = list(self.known_containers)
         return d
 
     def public_dict(self):
@@ -203,6 +209,8 @@ class HostConfig:
             auto_update=bool(data.get("auto_update", False)),
             inventory=list(data.get("inventory") or []),
             inventory_at=data.get("inventory_at") or "",
+            auto_add_containers=bool(data.get("auto_add_containers", False)),
+            known_containers=list(data.get("known_containers") or []),
         )
 
     def validate(self) -> "HostConfig":

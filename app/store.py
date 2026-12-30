@@ -113,6 +113,13 @@ class Store:
                       (host_id, host_id, int(history_limit)))
             return dict(c.execute("SELECT * FROM runs WHERE run_id=?", (rid,)).fetchone()), new_error
 
+    def add_event(self, type_, host_id, key, payload: dict) -> bool:
+        """Einmaliges Ereignis (z. B. 'inventory_new'); key verhindert Doppelmeldungen."""
+        with self.tx() as c:
+            cur = c.execute("INSERT OR IGNORE INTO events(type, host_id, run_id, payload, created_at) VALUES (?,?,?,?,?)",
+                            (type_, host_id, key, json.dumps(payload), now_iso()))
+            return cur.rowcount == 1
+
     def last_run(self, host_id):
         r = self._all("SELECT * FROM runs WHERE host_id=? ORDER BY first_seen_at DESC, rowid DESC LIMIT 1",
                       (host_id,))
@@ -186,3 +193,4 @@ class Store:
                 continue
         self.meta_set("legacy_reports_imported", now_iso())
         return n
+

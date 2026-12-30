@@ -1,4 +1,6 @@
 """Geschaeftslogik (framework-frei, daher unabhaengig von FastAPI testbar)."""
+import hashlib
+import json
 import secrets
 import time
 from datetime import datetime, timedelta, timezone
@@ -130,6 +132,7 @@ class Service:
                 host.host_token, host.fingerprint = exists.host_token, exists.fingerprint
                 host.created_at, host.monitoring_paused = exists.created_at, exists.monitoring_paused
                 host.inventory, host.inventory_at = exists.inventory, exists.inventory_at
+                host.known_containers = exists.known_containers
             cs.upsert_host(cfg, host)
         self.config.update(fn)
         self.store.audit(actor, "host_save", host.host_id)
@@ -169,24 +172,9 @@ class Service:
     def enroll(self, payload: dict, update_config: bool = False) -> dict:
         fpr = v.fingerprint(str(payload.get("fingerprint", "")))
         name = v.host_name(str(payload.get("host_name", "")))
-        containers, rejected = [], []
-        for c in payload.get("containers") or []:
-            try:
-                paths = []
-                for p in c.get("volume_paths") or []:
-                    try:
-                        paths.append(v.path(p))
-                    except v.ValidationError:
-                        rejected.append(str(p)[:200])
-                try:
-                    rules = Rules.from_dict(c)
-                except v.ValidationError:
-                    rules = Rules()
-                    rejected.append(f"Regeln {c.get('name')}"[:200])
-                containers.append(ContainerConfig(name=v.container_name(c.get("name")), volume_paths=paths,
-                                                  rules=rules, save_image=bool(c.get("save_image", True))))
-            except (v.ValidationError, AttributeError):
-                rejected.append(str(c)[:200])
+        rejected = []
+        containers = self._parse_payload_containers(payload.get("containers") or [], rejected)
+        seen = self._seen_names(payload.get("seen_containers") or [], containers)
         dbs = []
         for d in payload.get("db_containers") or []:
             dbs.append(DbContainerConfig(name=v.container_name(d.get("name")), db_user=v.db_user(d.get("db_user") or "postgres")))
@@ -219,6 +207,8 @@ class Service:
                     changed = False
                     if inventory:
                         h["inventory"], h["inventory_at"] = inventory, now_iso()
+                    if seen:
+                        h["known_containers"] = sorted(set(h.get("known_containers") or []) | set(seen))
                     if update_config:
                         h["host_name"] = name
                         h["containers"] = [c.to_dict() for c in containers]
@@ -238,13 +228,103 @@ class Service:
             host = HostConfig(host_name=name, host_id=hid, nas_mount=mon_nas, containers=containers,
                               db_containers=dbs, extra_paths=extra, native_dbs=natives, dest_name=dest,
                               host_token=token, fingerprint=fpr, created_at=now_iso(),
-                              inventory=inventory, inventory_at=now_iso() if inventory else "")
+                              inventory=inventory, inventory_at=now_iso() if inventory else "",
+                              auto_add_containers=bool(payload.get("auto_add_containers", True)),
+                              auto_update=bool(payload.get("auto_update", True)),
+                              known_containers=sorted(seen))
             hosts.append(host.validate().to_dict())
             return hid, token, True, True, ""
         hid, token, created, changed, own_cron = self.config.update(fn)
         self.store.audit("enroll", "host_enroll", hid, f"created={created} config_updated={changed} rejected={len(rejected)}")
         return {"host_id": hid, "host_token": token, "created": created, "config_updated": changed,
                 "cron_schedule": own_cron or self.cron_schedule, "rejected_paths": rejected}
+
+    @staticmethod
+    def _parse_payload_containers(items, rejected: list) -> List[ContainerConfig]:
+        out = []
+        for c in items:
+            try:
+                paths = []
+                for p in c.get("volume_paths") or []:
+                    try:
+                        paths.append(v.path(p))
+                    except v.ValidationError:
+                        rejected.append(str(p)[:200])
+                try:
+                    rules = Rules.from_dict(c)
+                except v.ValidationError:
+                    rules = Rules()
+                    rejected.append(f"Regeln {c.get('name')}"[:200])
+                out.append(ContainerConfig(name=v.container_name(c.get("name")), volume_paths=paths,
+                                           rules=rules, save_image=bool(c.get("save_image", True))))
+            except (v.ValidationError, AttributeError):
+                rejected.append(str(c)[:200])
+        return out
+
+    @staticmethod
+    def _seen_names(raw, containers) -> List[str]:
+        names = {c.name for c in containers}
+        for n in raw:
+            try:
+                names.add(v.container_name(n))
+            except v.ValidationError:
+                pass
+        return sorted(names)
+
+    def submit_inventory(self, host_id: str, payload: dict) -> dict:
+        """Nachscan eines Clients: Inventar aktualisieren, neue Container ggf. automatisch aufnehmen."""
+        rejected: list = []
+        found = self._parse_payload_containers(payload.get("containers") or [], rejected)
+        docker = bool(payload.get("docker", bool(found)))
+        pg_names = set()
+        for n in payload.get("postgres_containers") or []:
+            try:
+                pg_names.add(v.container_name(n))
+            except v.ValidationError:
+                pass
+        inventory = self.clean_inventory(payload.get("inventory") or [])
+        result = {}
+
+        def fn(cfg):
+            for h in cfg.get("hosts") or []:
+                if str(h.get("host_id")) != host_id:
+                    continue
+                host = HostConfig.from_dict(h)
+                configured = {c.name for c in host.containers} | {d.name for d in host.db_containers}
+                known = set(host.known_containers) | configured
+                seen = {c.name for c in found}
+                new = [c for c in found if c.name not in known]
+                added = []
+                if host.auto_add_containers:
+                    for c in new:
+                        host.containers.append(c)
+                        added.append(c.name)
+                        if c.name in pg_names and c.name not in {d.name for d in host.db_containers}:
+                            host.db_containers.append(DbContainerConfig(name=c.name))
+                gone = sorted(n for n in configured if docker and n not in seen)
+                before = {it["path"] for it in host.inventory} | {p.path for p in host.extra_paths}
+                new_paths = [it["path"] for it in inventory if it["path"] not in before]
+                for it in inventory:
+                    it["new"] = it["path"] in new_paths
+                if inventory or not docker:
+                    host.inventory, host.inventory_at = inventory, now_iso()
+                host.known_containers = sorted(known | seen)
+                cs.upsert_host(cfg, host.validate())
+                result.update(host_name=host.host_name, added_containers=added,
+                              new_containers=[c.name for c in new if c.name not in added],
+                              new_paths=new_paths, gone_containers=gone, rejected=rejected)
+                return True
+            raise NotFound(f"Host-ID {host_id} nicht konfiguriert")
+        self.config.update(fn)
+        changes = {k: result[k] for k in ("added_containers", "new_containers", "new_paths", "gone_containers")}
+        if any(changes.values()):
+            digest = hashlib.sha256(json.dumps(changes, sort_keys=True).encode()).hexdigest()[:40]
+            self.store.add_event("inventory_new", host_id, f"inv-{host_id}-{digest}"[:64],
+                                 dict(changes, host_name=result["host_name"]))
+            self.store.audit("host", "inventory_update", host_id,
+                             f"neu={len(result['new_containers'])} aufgenommen={len(result['added_containers'])} "
+                             f"pfade={len(result['new_paths'])} weg={len(result['gone_containers'])}")
+        return result
 
     @staticmethod
     def clean_inventory(items) -> List[dict]:

@@ -158,6 +158,17 @@ def fmt_digest(d):
 
 def fmt_event(ev):
     p = ev.get("payload", {})
+    if ev.get("type") == "inventory_new":
+        lines = [f"🆕 <b>Neu auf {esc(p.get('host_name') or ev['host_id'])}</b> (ID {esc(ev['host_id'])})"]
+        if p.get("added_containers"):
+            lines.append("Automatisch ins Backup aufgenommen: " + ", ".join(esc(c) for c in p["added_containers"]))
+        if p.get("new_containers"):
+            lines.append("Neue Container (nicht aufgenommen): " + ", ".join(esc(c) for c in p["new_containers"]))
+        if p.get("new_paths"):
+            lines.append("Neue Pfade – bitte im Adminmenü prüfen: " + ", ".join(esc(x) for x in p["new_paths"][:15]))
+        if p.get("gone_containers"):
+            lines.append("Nicht mehr vorhanden: " + ", ".join(esc(c) for c in p["gone_containers"]))
+        return "\n".join(lines)
     return (f"🔴 <b>Backup-Fehler</b>: {esc(p.get('host_name') or ev['host_id'])} (ID {esc(ev['host_id'])})\n"
             f"Exit-Code {esc(p.get('exit_code', '?'))} · {esc(ev.get('created_at', ''))}\n{esc(str(p.get('message', ''))[:600])}")
 
@@ -348,7 +359,7 @@ class Bot:
 
     def poll_events(self):
         cursor = int(self.state.get("event_cursor", "0"))
-        for ev in self.api.get("/api/events", params={"after": cursor, "types": "run_error"})["events"]:
+        for ev in self.api.get("/api/events", params={"after": cursor, "types": "run_error,inventory_new"})["events"]:
             self.broadcast(fmt_event(ev), f"event:{ev['id']}")
             self.state.set("event_cursor", ev["id"])
 
@@ -406,3 +417,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

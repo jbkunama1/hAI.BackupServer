@@ -61,7 +61,7 @@ def env(tmp_path):
     data.mkdir()
     (tmp_path / "root").mkdir()
     e = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}", FAKE_LOG_DIR=str(logs), FAKE_DATA_DIR=str(data),
-             HAI_SCAN_ROOT=str(tmp_path / "root"),
+             HAI_SCAN_ROOT=str(tmp_path / "root"), HAI_RESCAN="false",
              HAI_STATE_DIR=str(tmp_path / "state"), HAI_LOGFILE=str(tmp_path / "backup.log"),
              HAI_TARGET_DIR=str(tmp_path / "opt"), HAI_CRON_DIR=str(tmp_path / "cron"), HAI_SKIP_ROOT_CHECK="1")
     return e, tmp_path
@@ -296,6 +296,29 @@ def test_enroll_scan_suggests_host_paths(svc, env):
     r = subprocess.run(["bash", str(s), "--scan", "--no-docker", "--host-name", "testhost"], env=e, capture_output=True, text=True)
     assert r.returncode == 0 and not [l for l in r.stdout.splitlines() if l.startswith("{")]
     assert "Erkenne Container" not in r.stdout
+
+
+def test_backup_run_reports_inventory(svc, env):
+    e, tmp = env
+    e["HAI_RESCAN"] = "true"
+    (tmp / "root" / "opt" / "neuapp").mkdir(parents=True)
+    e["HAI_RESCAN_DIRS"] = str(tmp / "root" / "opt") + "/*/"
+    svc.config.update(lambda cfg: cfg["hosts"][0].update({"containers": [
+        {"name": "web", "volume_paths": [str(tmp / "datadir")]}], "db_containers": []}))
+    p = tmp / "b.sh"
+    p.write_text(svc.render_script("5"))
+    r = subprocess.run(["bash", str(p)], env=e, capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    bodies = [json.loads(x) for x in (tmp / "logs" / "curl.log").read_text().splitlines() if x.startswith("{")]
+    inv = [b for b in bodies if "containers" in b]
+    assert len(inv) == 1 and inv[0]["docker"] is True
+    assert [c["name"] for c in inv[0]["containers"]] == ["web", "db"]          # "Bad Name" verworfen
+    assert inv[0]["postgres_containers"] == ["db"]
+    assert [i["path"] for i in inv[0]["inventory"]] == [str(tmp / "root" / "opt" / "neuapp")]
+    assert "Nachscan" in r.stdout
+    # Server versteht die Nutzlast
+    res = svc.submit_inventory("5", inv[0])
+    assert "db" in res["new_containers"] + res["added_containers"]
 
 
 def test_enroll_help_and_unknown_option(svc, env):

@@ -20,6 +20,7 @@ BACKUP_DEST="${NAS_BASE_PATH}/${DEST_NAME}"
 ORCH_URL={{ orchestrator_url|shq }}
 HOST_TOKEN={{ host_token|shq }}
 AUTO_UPDATE={{ 'true' if auto_update else 'false' }}
+ENABLE_RESCAN="${HAI_RESCAN:-true}"
 ENABLE_NOTIFICATIONS={{ 'true' if notifications_enabled else 'false' }}
 NOTIFY_METHOD={{ notification_method|shq }}
 NTFY_TOPIC={{ ntfy_topic|shq }}
@@ -140,6 +141,66 @@ auto_update() {
   else
     rm -f "$tmp"
   fi
+}
+
+# Nachscan: meldet Container und neue Ordner (/opt, /srv, /home) an den Server.
+# Der Server nimmt neue Container je nach Einstellung automatisch auf; per Auto-Update
+# landen sie im Script fuer den naechsten Lauf. Fehler hier brechen das Backup nie ab.
+scan_forbidden() {
+  case "$1" in
+    /|/etc|/root|/boot|/run|/var|/var/run|/usr|/bin|/sbin|/lib|/lib64|/home) return 0 ;;
+    /proc*|/sys*|/dev*|*docker.sock|*secret*) return 0 ;;
+  esac
+  return 1
+}
+report_inventory() {
+  [ "$ENABLE_RESCAN" = "true" ] || return 0
+  local cj="" pj="" ij="" name image digests save paths src typ dst ex md d b kb f
+  local docker_ok=false
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    docker_ok=true
+    while IFS= read -r name; do
+      printf '%s' "$name" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$' || continue
+      image="$(docker inspect --format '{{ '{{.Config.Image}}' }}' "$name" 2>/dev/null || true)"
+      digests="$(docker image inspect --format '{{ '{{len .RepoDigests}}' }}' "$image" 2>/dev/null || echo 0)"
+      save=true; [ "${digests:-0}" != "0" ] && save=false
+      paths=""
+      while IFS='|' read -r typ src dst; do
+        [ -n "${src:-}" ] || continue
+        case "$typ" in bind|volume) ;; *) continue ;; esac
+        scan_forbidden "$src" && continue
+        [ -d "$src" ] || continue
+        paths="${paths:+$paths,}\"$(json_escape "$src")\""
+      done < <(docker inspect --format '{{ '{{range .Mounts}}{{.Type}}|{{.Source}}|{{.Destination}}{{"\\n"}}{{end}}' }}' "$name" 2>/dev/null)
+      ex="[]"; md="[]"
+      case "$image" in
+        *pihole*) ex='["listsCache/","pihole-FTL.db"]' ;;
+        *fhempy*) ;;
+        *fhem*) md='["log/:90"]' ;;
+      esac
+      cj="${cj:+$cj,}{\"name\":\"$(json_escape "$name")\",\"volume_paths\":[${paths}],\"save_image\":${save},\"excludes\":${ex},\"max_days\":${md}}"
+      case "$image" in *postgres*) pj="${pj:+$pj,}\"$(json_escape "$name")\"" ;; esac
+    done < <(docker ps -a --format '{{ '{{.Names}}' }}' 2>/dev/null)
+  fi
+  # shellcheck disable=SC2086
+  for d in ${HAI_RESCAN_DIRS:-/opt/*/ /srv/*/ /home/*/}; do
+    [ -d "$d" ] || continue
+    d="${d%/}"; b="${d##*/}"
+    case "$b" in containerd|docker|backup|lost+found) continue ;; esac
+    kb="$(timeout 20 du -skx "$d" 2>/dev/null | cut -f1 | head -n1 || true)"
+    printf '%s' "$kb" | grep -Eq '^[0-9]+$' || kb=0
+    ij="${ij:+$ij,}{\"path\":\"$(json_escape "$d")\",\"kind\":\"$(case "$d" in /opt/*) echo opt;; /srv/*) echo srv;; *) echo home;; esac)\",\"size_kb\":${kb},\"recommended\":true,\"note\":\"Nachscan\"}"
+  done
+  f="$(mktemp "${STATE_DIR}/inv.XXXXXX" 2>/dev/null)" || return 0
+  printf '{"docker":%s,"containers":[%s],"postgres_containers":[%s],"inventory":[%s]}' "$docker_ok" "$cj" "$pj" "$ij" > "$f"
+  if curl -fsS -m 30 -H "X-Host-Token: ${HOST_TOKEN}" -H 'Content-Type: application/json' \
+       --data-binary "@${f}" "${ORCH_URL}/api/hosts/${HOST_ID}/inventory" -o "${f}.out" 2>/dev/null; then
+    log "Nachscan gemeldet: $(tr -d '\n' < "${f}.out" | cut -c1-300)"
+  else
+    log "Hinweis: Nachscan konnte nicht gemeldet werden (Server nicht erreichbar)"
+  fi
+  rm -f "$f" "${f}.out"
+  return 0
 }
 
 check_nas() {
@@ -307,6 +368,7 @@ backup_db() {
 backup_main() {
   log "=== Start Backup ${HOSTNAME_CFG} (Host-ID ${HOST_ID}, Lauf ${RUN_ID}) ==="
   emit_report running 0 "Lauf gestartet" || true
+  report_inventory
   auto_update
 {% if uses_docker %}
   command -v docker >/dev/null 2>&1 || fatal "docker nicht gefunden"

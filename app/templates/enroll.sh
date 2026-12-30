@@ -94,7 +94,7 @@ IP="$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^192\.168\.' | head -n1 |
 IP_SUFFIX="${IP##*.}"
 printf '%s' "$IP_SUFFIX" | grep -Eq '^[0-9]{1,3}$' || IP_SUFFIX=""
 
-CJSON=""; DJSON=""; PJSON_ALL=""; IJSON=""; NATIVE=()
+CJSON=""; DJSON=""; PJSON_ALL=""; IJSON=""; NATIVE=(); SEEN=()
 COVERED=()     # bereits ueber Container gesicherte Pfade
 REPORT=()
 
@@ -104,6 +104,7 @@ if [ "$USE_DOCKER" = "true" ]; then
   while IFS= read -r name; do
     [ -n "$name" ] || continue
     if ! printf '%s' "$name" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$'; then echo "  uebersprungen (Name ungueltig): $name"; continue; fi
+    SEEN+=("$name")
     image="$(docker inspect --format '{{.Config.Image}}' "$name" 2>/dev/null || true)"
     digests="$(docker image inspect --format '{{len .RepoDigests}}' "$image" 2>/dev/null || echo 0)"
     save_image=true; [ "${digests:-0}" != "0" ] && save_image=false      # aus Registry ladbar -> kein Image-Export
@@ -211,7 +212,7 @@ done
 NJSON="$(jarr "${NATIVE[@]}")"
 [ "${#NATIVE[@]}" -eq 0 ] && NJSON="[]"
 
-PAYLOAD="{\"host_name\":\"$(json_escape "$HOST_NAME")\",\"fingerprint\":\"${FPR}\",\"ip_suffix\":\"${IP_SUFFIX}\",\"update_config\":${UPDATE_CFG},\"containers\":[${CJSON}],\"db_containers\":[${DJSON}],\"extra_paths\":[${PJSON_ALL}],\"native_dbs\":${NJSON},\"inventory\":[${IJSON}]}"
+PAYLOAD="{\"host_name\":\"$(json_escape "$HOST_NAME")\",\"fingerprint\":\"${FPR}\",\"ip_suffix\":\"${IP_SUFFIX}\",\"update_config\":${UPDATE_CFG},\"containers\":[${CJSON}],\"db_containers\":[${DJSON}],\"extra_paths\":[${PJSON_ALL}],\"native_dbs\":${NJSON},\"seen_containers\":$(jarr "${SEEN[@]}"),\"auto_add_containers\":true,\"auto_update\":true,\"inventory\":[${IJSON}]}"
 if [ "$DRY" = "true" ]; then
   echo "== Nur Untersuchung - nichts gesendet. Ziel waere ${ORCH_URL}/api/enroll =="
   [ -n "$IP_SUFFIX" ] && echo "Zielordner auf dem NAS: ${HOST_NAME}_${IP_SUFFIX}"

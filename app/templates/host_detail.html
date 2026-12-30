@@ -7,7 +7,7 @@
   <p>Container: {% for c in host.containers %}<code class="inline">{{ c.name }}</code>{% if c.all_paths() %} ({{ c.all_paths()|join(', ') }}){% endif %}; {% else %}<span class="muted">keine</span>{% endfor %}</p>
   <p>DB: {% for d in host.db_containers %}<code class="inline">{{ d.name }}</code> ({{ d.db_user }}); {% else %}<span class="muted">keine</span>{% endfor %}</p>
   <p>Zusatzpfade: {% for p in host.extra_paths %}<code class="inline">{{ p.path }}</code>{% if p.rules.tokens() %} ({{ p.rules.tokens()|join(' ') }}){% endif %}; {% else %}<span class="muted">keine</span>{% endfor %}</p>
-  <p>Lokale Datenbanken: {{ host.native_dbs|join(', ') if host.native_dbs else '–' }} · Ziel: <code class="inline">{{ host.dest_name or host.host_name }}</code> · Zeitplan: <code class="inline">{{ host.cron_schedule or 'Standard' }}</code></p>
+  <p>Lokale Datenbanken: {{ host.native_dbs|join(', ') if host.native_dbs else '–' }} · Ziel: <code class="inline">{{ host.dest_name or host.host_name }}</code> · Neue Container: {{ 'automatisch' if host.auto_add_containers else 'nur melden' }} · Auto-Update: {{ 'an' if host.auto_update else 'aus' }} · Zeitplan: <code class="inline">{{ host.cron_schedule or 'Standard' }}</code></p>
   <p>Letzter erfolgreicher Lauf: {{ info.last_success_at|fmt_ts }} · Erwartet alle {{ info.interval_hours|round(1) }} h</p>
   <div class="row">
     <a class="btn secondary" href="/hosts/{{ host.host_id }}/edit">Bearbeiten</a>
@@ -29,7 +29,7 @@ sudo bash bootstrap.sh --run-now</pre>
 {% set active = host.extra_paths|map(attribute='path')|list %}
 <div class="tablewrap"><table><thead><tr><th></th><th>Pfad</th><th>Art</th><th>Größe</th><th>Hinweis</th></tr></thead><tbody>
 {% for it in host.inventory %}<tr><td><input type="checkbox" name="path" value="{{ it.path }}"{% if it.path in active %} checked{% endif %}></td>
-<td><code class="inline">{{ it.path }}</code>{% if it.recommended %} <span class="pill ok">empfohlen</span>{% endif %}</td>
+<td><code class="inline">{{ it.path }}</code>{% if it.new %} <span class="pill warn">neu</span>{% endif %}{% if it.recommended %} <span class="pill ok">empfohlen</span>{% endif %}</td>
 <td>{{ it.kind }}</td><td>{{ (it.size_kb * 1024)|human_size }}</td><td class="wrap">{{ it.note }}</td></tr>{% endfor %}
 </tbody></table></div>
 <button class="btn" type="submit">Auswahl übernehmen</button></form></div>

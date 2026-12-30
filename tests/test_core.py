@@ -202,6 +202,47 @@ def test_enroll_with_scan_and_apply_inventory(svc):
     assert [i["path"] for i in h.inventory] == ["/srv/neu"] and sorted(p.path for p in h.extra_paths) == ["/opt/app", "/root"]
 
 
+def test_rescan_adds_new_containers_and_reports(svc):
+    r = svc.enroll({"host_name": "dock", "fingerprint": "9" * 32,
+                    "containers": [{"name": "app", "volume_paths": ["/srv/app"]}],
+                    "seen_containers": ["app", "abgewaehlt"]})
+    hid = r["host_id"]
+    h = svc.host(hid)
+    assert h.auto_add_containers and h.auto_update and h.known_containers == ["abgewaehlt", "app"]
+    scan = {"docker": True,
+            "containers": [{"name": "app", "volume_paths": ["/srv/app"]},
+                           {"name": "abgewaehlt", "volume_paths": ["/srv/x"]},
+                           {"name": "neu-pihole", "volume_paths": ["/srv/pi"], "save_image": False,
+                            "excludes": ["listsCache/"]},
+                           {"name": "neu-db", "volume_paths": []}],
+            "postgres_containers": ["neu-db"],
+            "inventory": [{"path": "/opt/neu", "kind": "opt", "size_kb": 5}]}
+    res = svc.submit_inventory(hid, scan)
+    assert sorted(res["added_containers"]) == ["neu-db", "neu-pihole"] and res["new_paths"] == ["/opt/neu"]
+    h = svc.host(hid)
+    names = [c.name for c in h.containers]
+    assert "abgewaehlt" not in names and {"app", "neu-pihole", "neu-db"} <= set(names)   # Abgewaehltes bleibt draussen
+    assert [d.name for d in h.db_containers] == ["neu-db"]
+    pi = next(c for c in h.containers if c.name == "neu-pihole")
+    assert pi.rules.excludes == ["listsCache/"] and pi.save_image is False
+    assert h.inventory[0]["new"] is True and "/opt/neu" not in [p.path for p in h.extra_paths]   # Pfade nur melden
+    ev = svc.store.events_after(0, ("inventory_new",))
+    assert len(ev) == 1 and "neu-pihole" in ev[0]["payload"]["added_containers"]
+    # Zweiter identischer Scan: nichts Neues, keine weitere Meldung
+    res2 = svc.submit_inventory(hid, scan)
+    assert not res2["added_containers"] and not res2["new_paths"]
+    assert len(svc.store.events_after(0, ("inventory_new",))) == 1
+    # Container verschwindet -> gemeldet; ohne Auto-Aufnahme nur Meldung
+    h = svc.host(hid)
+    h.auto_add_containers = False
+    svc.save_host(h, "t")
+    res3 = svc.submit_inventory(hid, {"docker": True, "containers": [{"name": "app"}, {"name": "spaeter"}]})
+    assert res3["new_containers"] == ["spaeter"] and not res3["added_containers"] and "neu-pihole" in res3["gone_containers"]
+    assert "spaeter" not in [c.name for c in svc.host(hid).containers]
+    with pytest.raises(Exception):
+        svc.submit_inventory("gibtsnicht", scan)
+
+
 def test_old_hosts_yml_without_new_fields_loads(svc):
     h = svc.host("5")
     assert h.host_token and h.created_at and not h.monitoring_paused
