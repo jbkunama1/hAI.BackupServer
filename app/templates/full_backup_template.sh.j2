@@ -155,7 +155,9 @@ auto_update() {
   local tmp
   tmp="$(mktemp "${STATE_DIR}/update.XXXXXX")" || return 0
   if curl -fsS -m 30 -H "X-Host-Token: ${HOST_TOKEN}" "${ORCH_URL}/script/${HOST_ID}" -o "$tmp" 2>/dev/null \
-     && bash -n "$tmp" 2>/dev/null && ! cmp -s "$tmp" "$SCRIPT_PATH"; then
+     && bash -n "$tmp" 2>/dev/null \
+     && ! cmp -s <(grep -v '^# Generiert:' "$tmp") <(grep -v '^# Generiert:' "$SCRIPT_PATH"); then
+    # Zeitstempel im Kopf zaehlt nicht als Aenderung
     chmod 700 "$tmp" && mv -f "$tmp" "$SCRIPT_PATH" && log "Script aktualisiert (gilt ab dem naechsten Lauf)."
   else
     rm -f "$tmp"
