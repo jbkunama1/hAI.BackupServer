@@ -79,7 +79,7 @@ human() { local k="${1:-0}"; if [ "$k" -ge 1048576 ]; then echo "$((k / 1048576)
 active() { command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$1" 2>/dev/null; }
 
 [ "$DRY" = "true" ] || [ "${HAI_SKIP_ROOT_CHECK:-0}" = "1" ] || [ "$(id -u)" -eq 0 ] || die "Bitte als root ausfuehren (sudo)."
-for c in curl rsync gzip findmnt sha256sum; do need "$c"; done
+for c in curl tar gzip findmnt sha256sum; do need "$c"; done
 if [ "$USE_DOCKER" = "true" ] && ! command -v docker >/dev/null 2>&1; then
   echo "Hinweis: docker nicht gefunden - Host wird ohne Container gesichert."
   USE_DOCKER=false
@@ -251,4 +251,3 @@ echo "== Fertig: Host-ID ${HOST_ID}, Script ${SCRIPT}, Zeitplan '${CRON_SCHEDULE
 echo "Pruefen Sie, dass ${HOST_NAME} das NAS unter dem konfigurierten Pfad gemountet hat."
 echo "Alte Backup-Cronjobs dieses Hosts (z. B. full_backup_*.sh in der Crontab) bitte erst nach dem ersten erfolgreichen Lauf entfernen."
 if [ "$RUN_NOW" = "true" ]; then "$SCRIPT"; else echo "Erster Lauf: sudo ${SCRIPT}"; fi
-

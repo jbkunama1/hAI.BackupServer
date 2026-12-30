@@ -4,7 +4,7 @@
 <h2>🚀 Neuen Host einrichten</h2>
 <div class="card">
   <p>Status: {% if enroll_enabled %}<span class="pill ok">Enrollment aktiv</span>{% else %}<span class="pill err">Deaktiviert</span> – Umgebungsvariable <code class="inline">ENROLL_TOKEN</code> setzen und Stack neu deployen.{% endif %}</p>
-  <p class="muted">Das Enroll-Token wird hier nie angezeigt. Voraussetzung auf jedem Host: Docker, rsync, curl, findmnt – und das NAS ist unter <code class="inline">{{ nas_base_path }}</code> bereits gemountet (das Script richtet keinen Mount ein).</p>
+  <p class="muted">Das Enroll-Token wird hier nie angezeigt. Voraussetzung auf jedem Host: tar, gzip, curl, findmnt (Docker nur für Container) – und das NAS ist unter <code class="inline">{{ nas_base_path }}</code> bereits gemountet (das Script richtet keinen Mount ein).</p>
   <h3>Variante A – universell (Auto-Erkennung)</h3>
 <pre>curl -fsS http://{{ orchestrator_host }}:8080/enroll.sh -o enroll.sh
 less enroll.sh                     # vor dem Ausführen prüfen

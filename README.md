@@ -13,7 +13,7 @@
 
 > Zentrales Backup-Control-Center für Docker- und Linux-Hosts: Web-Adminmenü, automatisch generierte Backup-Scripte, universelles Enroll-Script, Monitoring mit Historie, Telegram-Admin-Bot, REST-API und MCP.
 
-`self-hosted` · `docker` · `backup` · `fastapi` · `bash` · `rsync` · `monitoring` · `telegram-bot` · `mcp` · `portainer` · `ghcr`
+`self-hosted` · `docker` · `backup` · `fastapi` · `bash` · `tar` · `monitoring` · `telegram-bot` · `mcp` · `portainer` · `ghcr`
 
 ---
 
@@ -101,7 +101,7 @@ Die Templates stammen aus dem Image; es gibt keinen Template-Bind-Mount.
 
 ## 🖥️ Hosts anbinden
 
-**Voraussetzung auf jedem Client:** rsync, curl, findmnt (Docker nur, wenn Container gesichert werden) und die Freigabe **bereits gemountet** – kein Script richtet einen Mount ein. Standard für alle Geräte ist die Samba-Freigabe `highfishNAS25` auf ssh26 (liegt dort auf der USB-Platte `/mnt/USBHDD_SERVERBACKUP`):
+**Voraussetzung auf jedem Client:** tar, gzip, curl, findmnt (Docker nur, wenn Container gesichert werden) und die Freigabe **bereits gemountet** – kein Script richtet einen Mount ein. Standard für alle Geräte ist die Samba-Freigabe `highfishNAS25` auf ssh26 (liegt dort auf der USB-Platte `/mnt/USBHDD_SERVERBACKUP`):
 
 ```fstab
 //192.168.178.26/highfishNAS25 /mnt/highfishNAS25 cifs credentials=/root/.smb-highfishNAS25,iocharset=utf8,vers=3.1.1,nofail,noauto,x-systemd.automount 0 0
@@ -141,7 +141,7 @@ Zusatzpfade:  /etc;!pihole/listsCache/;!pihole/pihole-FTL.db
 
 | Regel | Wirkung |
 |---|---|
-| `!muster` | nicht sichern (rsync-Muster); schon gesicherte Treffer werden aus dem Backup entfernt |
+| `!muster` | nicht sichern; `ordner/` trifft den Ordner überall, `/x` nur oben im gesicherten Pfad |
 | `~ordner/:90` | in diesem Unterordner nur Dateien der letzten 90 Tage |
 | `#ordner/:2` | nur die 2 neuesten Dateien; `#./:2` gilt für den Pfad selbst |
 | `-image` | Container-Image nicht exportieren (bei GHCR/Docker-Hub-Images, die sich neu laden lassen) |
@@ -199,7 +199,7 @@ pip install -r requirements.txt -r telegram_bot/requirements.txt pytest httpx
 python -m pytest -q
 ```
 
-Geprüft werden Validierung, SQLite-Speicher (parallele Schreibzugriffe, Migration), Zustandslogik, Enrollment, die generierten Bash-Scripte mit gemocktem Docker/NAS/curl/rsync, der Bot und die Templates. Die HTTP-API-Tests laufen in der CI. Ein End-to-End-Test auf deinen echten Hosts ersetzt das nicht.
+Geprüft werden Validierung, SQLite-Speicher (parallele Schreibzugriffe, Migration), Zustandslogik, Enrollment, die generierten Bash-Scripte mit gemocktem Docker/NAS/curl und echtem tar, der Bot und die Templates. Die HTTP-API-Tests laufen in der CI. Ein End-to-End-Test auf deinen echten Hosts ersetzt das nicht.
 
 ## 🗺️ Roadmap
 
@@ -217,4 +217,3 @@ Geprüft werden Validierung, SQLite-Speicher (parallele Schreibzugriffe, Migrati
 ## 📄 Lizenz
 
 MIT – siehe [LICENSE](LICENSE). Keine Gewährleistung für Datensicherheit. Ein Backup ist erst durch einen erfolgreichen Restore-Test praktisch überprüft.
-
