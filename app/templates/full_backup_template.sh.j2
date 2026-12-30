@@ -31,7 +31,12 @@ VERSION_KEEP_COUNT={{ versioning_keep_count }}
 
 STATE_DIR="${HAI_STATE_DIR:-/var/lib/hai-backup}/${HOST_ID}"
 SPOOL_DIR="${STATE_DIR}/spool"
-LOGFILE="${HAI_LOGFILE:-/var/log/backup_${HOST_ID}.log}"
+# Lokales Log auf der Platte (nicht /var/log: bei DietPi im RAM). Jeder Lauf zusaetzlich
+# als eigene Datei auf der Freigabe unter <Ziel>/logs/.
+LOGFILE="${HAI_LOGFILE:-${STATE_DIR}/backup.log}"
+RUN_LOG="${STATE_DIR}/run.log"
+NAS_OK=false
+LOG_KEEP=30
 SCRIPT_PATH="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 START_TS="$(date +%s)"
 TIMESTAMP="$(date +%Y-%m-%d_%H-%M-%S)"
@@ -46,6 +51,15 @@ log() {
   m="[$(date '+%Y-%m-%d %H:%M:%S')] $*"
   echo "$m"
   echo "$m" >> "$LOGFILE" 2>/dev/null || true
+  echo "$m" >> "$RUN_LOG" 2>/dev/null || true
+}
+
+# Laufprotokoll auf die Freigabe kopieren (nur wenn der Mount geprueft wurde)
+save_run_log() {
+  [ "$NAS_OK" = "true" ] && [ -f "$RUN_LOG" ] || return 0
+  mkdir -p "${BACKUP_DEST}/logs" 2>/dev/null || return 0
+  cp -f "$RUN_LOG" "${BACKUP_DEST}/logs/${TIMESTAMP}.log" 2>/dev/null || return 0
+  ( cd "${BACKUP_DEST}/logs" && ls -1t ./*.log 2>/dev/null | tail -n +$((LOG_KEEP + 1)) | xargs -r rm -f -- ) || true
 }
 note_fail() { FAILED=$((FAILED + 1)); MESSAGES="${MESSAGES}FEHLER: $* | "; log "FEHLER: $*"; }
 note_warn() { WARNINGS=$((WARNINGS + 1)); MESSAGES="${MESSAGES}WARNUNG: $* | "; log "WARNUNG: $*"; }
@@ -115,6 +129,7 @@ on_exit() {
   msg="${MESSAGES:-Backup ${HOSTNAME_CFG} abgeschlossen.}"
   [ "$status" = "error" ] && msg="Backup ${HOSTNAME_CFG} fehlgeschlagen (Exit ${rc}). ${MESSAGES}"
   log "=== Ende: ${status} (Exit ${rc}) ==="
+  save_run_log
   emit_report "$status" "$rc" "$msg" || true
   [ "$status" = "ok" ] || notify "$status" "$msg"
   exit "$rc"
@@ -126,9 +141,13 @@ if command -v flock >/dev/null 2>&1 && [ -d "$STATE_DIR" ]; then
   exec 9>"${STATE_DIR}/lock"
   if ! flock -n 9; then
     trap - EXIT
-    log "Ein Lauf ist bereits aktiv - Abbruch ohne Meldung."
+    echo "Ein Lauf ist bereits aktiv - Abbruch ohne Meldung."
     exit 0
   fi
+fi
+: > "$RUN_LOG" 2>/dev/null || true
+if [ -f "$LOGFILE" ] && [ "$(wc -l < "$LOGFILE" 2>/dev/null || echo 0)" -gt 5000 ]; then
+  tail -n 2000 "$LOGFILE" > "${LOGFILE}.tmp" 2>/dev/null && mv -f "${LOGFILE}.tmp" "$LOGFILE"
 fi
 
 auto_update() {
@@ -203,17 +222,33 @@ report_inventory() {
   return 0
 }
 
+nas_mounted() {
+  local p="$NAS_BASE_PATH" target fstype
+  ls -d "${NAS_MOUNT}/." >/dev/null 2>&1 || true          # loest einen Automount aus
+  while [ ! -e "$p" ] && [ "$p" != "/" ]; do p="$(dirname "$p")"; done
+  target="$(findmnt -n -o TARGET -T "$p" 2>/dev/null | tail -n1)"
+  fstype="$(findmnt -n -o FSTYPE -T "$p" 2>/dev/null | tail -n1)"
+  [ -n "$target" ] && [ "$target" != "/" ] && [ "$fstype" != "autofs" ]
+}
+
 check_nas() {
   local p="$NAS_BASE_PATH" target fstype ok t
-  while [ ! -e "$p" ] && [ "$p" != "/" ]; do p="$(dirname "$p")"; done
   if [ "$REQUIRE_NAS_MOUNT" = "true" ]; then
     command -v findmnt >/dev/null 2>&1 || fatal "findmnt fehlt - NAS-Mount nicht pruefbar"
-    target="$(findmnt -n -o TARGET -T "$p" 2>/dev/null)"
+    if ! nas_mounted; then
+      log "Freigabe ${NAS_MOUNT} nicht eingehaengt - versuche mount (fstab)"
+      mount "$NAS_MOUNT" >/dev/null 2>&1 || true
+      sleep 2
+    fi
+  fi
+  while [ ! -e "$p" ] && [ "$p" != "/" ]; do p="$(dirname "$p")"; done
+  if [ "$REQUIRE_NAS_MOUNT" = "true" ]; then
+    target="$(findmnt -n -o TARGET -T "$p" 2>/dev/null | tail -n1)"
     if [ -z "$target" ] || [ "$target" = "/" ]; then
       fatal "Kein NAS-Mount unter ${NAS_BASE_PATH} (liegt auf dem lokalen Root-Dateisystem)"
     fi
     if [ -n "$NAS_FSTYPES" ]; then
-      fstype="$(findmnt -n -o FSTYPE -T "$p" 2>/dev/null)"
+      fstype="$(findmnt -n -o FSTYPE -T "$p" 2>/dev/null | tail -n1)"
       ok=false
       for t in $NAS_FSTYPES; do [ "$t" = "$fstype" ] && ok=true; done
       [ "$ok" = "true" ] || fatal "Dateisystemtyp '${fstype}' unter ${NAS_BASE_PATH} nicht erlaubt (${NAS_FSTYPES})"
@@ -223,48 +258,57 @@ check_nas() {
   t="${BACKUP_DEST}/.hai-write-test.$$"
   if ! ( : > "$t" ) 2>/dev/null; then fatal "Ziel ${BACKUP_DEST} nicht beschreibbar"; fi
   rm -f "$t"
+  NAS_OK=true
 }
 
-# Muster fuer rsync --exclude-from entschaerfen (Dateinamen mit [ ] * ? \)
-rsync_escape() { sed -e 's/[][*?\\]/\\&/g'; }
-
-# sync_dir QUELLE ZIEL BEZEICHNUNG [Regeln...]
-#   x:MUSTER        ausschliessen (rsync-Muster)
+# archive_dir QUELLE ZIEL BEZEICHNUNG [Regeln...]  -> ZIEL.tar.gz
+# Ein Archiv pro Ordner: Symlinks, Rechte und Eigentuemer bleiben erhalten, auch auf
+# Samba-/CIFS-Freigaben ohne Unix-Erweiterungen.
+#   x:MUSTER        ausschliessen (wie bisher; "ordner/" = Ordner ueberall, "/x" = nur oben)
 #   d:ORDNER/:TAGE  in ORDNER nur Dateien der letzten TAGE sichern
 #   k:ORDNER/:N     in ORDNER nur die N neuesten Dateien sichern
-#   fs              nicht in andere Dateisysteme absteigen (-x)
-# Ausgeschlossenes wird auch im Ziel entfernt (--delete-excluded).
-sync_dir() {
-  local src="$1" dest="$2" label="$3" tok spec dir n ef rc pre
+#   fs              nicht in andere Dateisysteme absteigen
+archive_dir() {
+  local src="$1" dest="$2" label="$3" tok spec dir n ef rc rel pat out
   shift 3
-  local args=(-a --delete --delete-excluded)
+  local args=(--warning=no-file-ignored)
+  local fixed=()
   ef="$(mktemp "${STATE_DIR}/excl.XXXXXX" 2>/dev/null || mktemp)"
   for tok in "$@"; do
     case "$tok" in
-      x:*) args+=("--exclude=${tok#x:}") ;;
-      fs) args+=(-x) ;;
+      x:*)
+        pat="${tok#x:}"; pat="${pat%/}"
+        case "$pat" in /*) pat=".${pat}" ;; esac
+        [ -n "$pat" ] && args+=("--exclude=${pat}") ;;
+      fs) args+=(--one-file-system) ;;
       d:*|k:*)
         spec="${tok#?:}"; n="${spec##*:}"; dir="${spec%:*}"
         [ -d "${src}/${dir}" ] || continue
-        pre="/${dir}"; [ "$dir" = "./" ] && pre="/"
+        rel="${dir#./}"; rel="./${rel}"; rel="${rel%/}/"; [ "$rel" = ".//" ] && rel="./"
         if [ "${tok%%:*}" = "d" ]; then
           find "${src}/${dir}" -type f -mtime +"$n" -printf '%P\n' 2>/dev/null
         else
           find "${src}/${dir}" -maxdepth 1 -type f -printf '%T@ %P\n' 2>/dev/null | sort -rn | tail -n +$((n + 1)) | cut -d' ' -f2-
-        fi | rsync_escape | sed "s|^|${pre}|" >> "$ef"
+        fi | sed "s|^|${rel}|" >> "$ef"
         ;;
     esac
   done
-  [ -s "$ef" ] && args+=("--exclude-from=${ef}")
-  mkdir -p "$dest"
-  rsync "${args[@]}" -- "${src}/" "${dest}/"
+  # feste Dateilisten: exakt und ab Wurzel vergleichen (keine Platzhalter)
+  [ -s "$ef" ] && fixed=(--anchored --no-wildcards --exclude-from="${ef}")
+  out="${dest}.tar.gz"
+  mkdir -p "$(dirname "$out")"
+  tar -C "$src" "${args[@]}" "${fixed[@]}" -czf "${out}.part" . 2>"${ef}.err"
   rc=$?
-  rm -f "$ef"
+  grep -v -E 'socket ignored|file changed as we read it' "${ef}.err" | head -n 20 | while IFS= read -r l; do log "tar: $l"; done
+  rm -f "$ef" "${ef}.err"
   case "$rc" in
-    0)  echo "${dest#"${RUN_DEST}/"} <- ${src}" >> "${RUN_DEST}/paths_map.txt" ;;
-    24) echo "${dest#"${RUN_DEST}/"} <- ${src}" >> "${RUN_DEST}/paths_map.txt"
-        note_warn "Waehrend der Sicherung von ${src} (${label}) sind Dateien verschwunden" ;;
-    *)  note_fail "rsync ${src} (${label}) fehlgeschlagen (Exit ${rc})" ;;
+    0)  mv -f "${out}.part" "$out"
+        echo "${out#"${RUN_DEST}/"} <- ${src}" >> "${RUN_DEST}/paths_map.txt" ;;
+    1)  mv -f "${out}.part" "$out"
+        echo "${out#"${RUN_DEST}/"} <- ${src}" >> "${RUN_DEST}/paths_map.txt"
+        note_warn "Waehrend der Sicherung von ${src} (${label}) haben sich Dateien geaendert" ;;
+    *)  rm -f "${out}.part"
+        note_fail "Archiv ${src} (${label}) fehlgeschlagen (tar Exit ${rc})" ;;
   esac
 }
 
@@ -295,7 +339,7 @@ backup_container() {
     i=$((i + 1))
     if [ "$i" -eq 1 ]; then dest="${RUN_DEST}/${name}_data"; else dest="${RUN_DEST}/${name}_data_${i}"; fi
     if [ ! -d "$p" ]; then note_fail "Datenpfad ${p} (${name}) existiert nicht"; continue; fi
-    sync_dir "$p" "$dest" "$name" "${rules[@]}"
+    archive_dir "$p" "$dest" "$name" "${rules[@]}"
   done
 }
 
@@ -306,10 +350,14 @@ backup_path() {
   if [ ! -e "$p" ]; then note_warn "Pfad ${p} existiert nicht - uebersprungen"; return 0; fi
   log "Sichere Pfad ${p}"
   if [ -d "$p" ]; then
-    sync_dir "$p" "${RUN_DEST}/files${p}" "$p" fs "$@"
+    archive_dir "$p" "${RUN_DEST}/files${p}" "$p" fs "$@"
   else
     mkdir -p "$(dirname "${RUN_DEST}/files${p}")"
-    rsync -a -- "$p" "${RUN_DEST}/files${p}" || note_fail "rsync ${p} fehlgeschlagen"
+    if tar -C "$(dirname "$p")" -czf "${RUN_DEST}/files${p}.tar.gz" "$(basename "$p")"; then
+      echo "files${p}.tar.gz <- ${p}" >> "${RUN_DEST}/paths_map.txt"
+    else
+      note_fail "Archiv ${p} fehlgeschlagen"
+    fi
   fi
 }
 
@@ -373,9 +421,11 @@ backup_main() {
 {% if uses_docker %}
   command -v docker >/dev/null 2>&1 || fatal "docker nicht gefunden"
 {% endif %}
-  command -v rsync >/dev/null 2>&1 || fatal "rsync nicht gefunden"
+  command -v tar >/dev/null 2>&1 || fatal "tar nicht gefunden"
   check_nas
-  if [ "$ENABLE_VERSIONING" = "true" ]; then RUN_DEST="${BACKUP_DEST}/${TIMESTAMP}"; else RUN_DEST="${BACKUP_DEST}/current"; fi
+  # Ohne Versionierung: in .current.part bauen und erst am Ende gegen current tauschen.
+  # Bei Fehlern bleibt der alte Stand als previous liegen.
+  if [ "$ENABLE_VERSIONING" = "true" ]; then RUN_DEST="${BACKUP_DEST}/${TIMESTAMP}"; else RUN_DEST="${BACKUP_DEST}/.current.part"; rm -rf "$RUN_DEST"; fi
   mkdir -p "$RUN_DEST" || fatal "Laufverzeichnis ${RUN_DEST} nicht anlegbar"
   : > "${RUN_DEST}/paths_map.txt"
 {% for c in containers %}
@@ -395,13 +445,19 @@ backup_main() {
   backup_system_info
   log "Sichere Crontab"
   crontab -l > "${RUN_DEST}/my_crontab_${HOST_ID}.backup" 2>/dev/null || log "Hinweis: keine Crontab fuer diesen Benutzer"
+  if [ "$ENABLE_VERSIONING" != "true" ]; then
+    rm -rf "${BACKUP_DEST}/previous"
+    [ -d "${BACKUP_DEST}/current" ] && mv -f "${BACKUP_DEST}/current" "${BACKUP_DEST}/previous"
+    mv -f "$RUN_DEST" "${BACKUP_DEST}/current" || note_fail "Tausch nach current fehlgeschlagen"
+    RUN_DEST="${BACKUP_DEST}/current"
+    [ "$FAILED" -eq 0 ] && rm -rf "${BACKUP_DEST}/previous"
+  fi
   if [ "$ENABLE_VERSIONING" = "true" ]; then
     log "Bereinige alte Versionen (behalte ${VERSION_KEEP_COUNT})"
-    ( cd "$BACKUP_DEST" && ls -1dt ./*/ 2>/dev/null | tail -n +$((VERSION_KEEP_COUNT + 1)) | xargs -r rm -rf -- ) || note_warn "Versionsbereinigung fehlgeschlagen"
+    ( cd "$BACKUP_DEST" && ls -1dt ./20*/ 2>/dev/null | tail -n +$((VERSION_KEEP_COUNT + 1)) | xargs -r rm -rf -- ) || note_warn "Versionsbereinigung fehlgeschlagen"
   fi
   return 0
 }
 
 backup_main
 exit $?
-
