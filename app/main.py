@@ -141,6 +141,11 @@ def get_script(host_id: str, _: str = Depends(host_or_admin)):
     return PlainTextResponse(svc.render_script(host_id), media_type="text/x-shellscript")
 
 
+@app.post("/api/hosts/{host_id}/inventory", summary="Nachscan eines Hosts melden (neue Container/Pfade)", tags=["monitoring"])
+def api_inventory(host_id: str, payload: dict, _: str = Depends(host_or_admin)):
+    return svc.submit_inventory(host_id, payload)
+
+
 @app.post("/api/hosts/{host_id}/report", summary="Backup-Ergebnis melden", tags=["monitoring"])
 def api_report(host_id: str, payload: dict, _: str = Depends(host_or_admin)):
     return {"status": "ok", "run": svc.submit_report(host_id, payload)["run"]}
@@ -278,7 +283,8 @@ def _host_from_form(form: dict, host_id: str) -> HostConfig:
         cron_schedule=str(form.get("cron_schedule", "")).strip(),
         dest_name=str(form.get("dest_name", "")).strip(),
         expected_interval_hours=v.number(form.get("expected_interval_hours"), "Intervall", 1, 744, None),
-        auto_update=bool(form.get("auto_update")))
+        auto_update=bool(form.get("auto_update")),
+        auto_add_containers=bool(form.get("auto_add_containers")))
 
 
 @app.get("/hosts/new")

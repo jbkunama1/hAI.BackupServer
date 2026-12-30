@@ -22,6 +22,7 @@
   </fieldset>
   <label>Erwartetes Intervall in Stunden (leer = globaler Standard)<input name="expected_interval_hours" value="{{ host.expected_interval_hours if host and host.expected_interval_hours else '' }}" inputmode="decimal"></label>
   <label><input type="checkbox" name="auto_update"{% if host and host.auto_update %} checked{% endif %}> Script-Auto-Update auf dem Client (wirksam ab dem übernächsten Lauf, nur mit gültiger Syntax)</label>
+  <label><input type="checkbox" name="auto_add_containers"{% if not host or host.auto_add_containers %} checked{% endif %}> Neue Container beim Nachscannen automatisch ins Backup aufnehmen (wirkt mit Auto-Update ab dem nächsten Lauf; neue Pfade außerhalb von Containern werden nur gemeldet)</label>
   <button class="btn" type="submit">Speichern</button> <a class="btn secondary" href="/">Abbrechen</a>
 </form>
 {% endblock %}

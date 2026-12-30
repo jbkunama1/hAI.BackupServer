@@ -27,6 +27,7 @@
 | 📦 Backup | Container-Daten, Images nur bei lokal gebauten Images, PostgreSQL-Dumps, Crontab |
 | 🐧 Linux-Hosts | Pfade ohne Docker (`/etc`, `/opt/*`, `/home/*`, `/root`), lokale MariaDB/PostgreSQL-Dumps, Paketliste und Systeminfo |
 | 🔎 Scan | `enroll.sh --scan` untersucht den Host und schlägt vor, was gesichert werden sollte; Auswahl per Häkchen im Adminmenü |
+| 🔁 Nachscan | Jeder Lauf meldet Container und neue Ordner; neue Container werden automatisch mitgesichert (abschaltbar), neue Pfade und verschwundene Container per Telegram gemeldet |
 | ✂️ Regeln | `!muster` ausschließen, `~log/:90` nur die letzten 90 Tage, `#ordner/:2` nur die 2 neuesten Dateien |
 | 🛡️ Schutz | Abbruch ohne NAS-Mount, Lock gegen Überlappung, Warnung statt falschem „OK“ |
 | 📊 Monitoring | Läufe mit Historie, Zustände (OK, Warnung, Fehler, überfällig, unklar, pausiert) |

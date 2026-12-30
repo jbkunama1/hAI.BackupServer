@@ -30,6 +30,19 @@ Was schon über einen Container gesichert wird, taucht nicht doppelt auf. Pfade 
 
 Images werden nur exportiert, wenn sie lokal gebaut wurden (kein Registry-Digest). Für GHCR- und Docker-Hub-Images genügt der Name in `<container>_image.txt`.
 
+## Automatischer Nachscan
+
+Jeder Backup-Lauf meldet vor dem Auto-Update an `POST /api/hosts/<ID>/inventory` (Host-Token), welche Container laufen und welche Ordner unter `/opt`, `/srv` und `/home` es gibt.
+
+| Fund | Reaktion |
+|---|---|
+| Neuer Container | mit „Neue Container automatisch aufnehmen“ (Standard bei neuen Hosts) sofort im Profil inkl. Pi-hole/FHEM-Regeln und Postgres-Dump; Auto-Update bringt ihn ins Script, gesichert wird ab dem nächsten Lauf. Ohne Schalter nur Meldung |
+| Beim Enroll abgewählter Container | bleibt draußen (der Server merkt sich alle schon gesehenen Container) |
+| Neuer Ordner | Markierung „neu“ im Inventar + Telegram-Hinweis, aber **nie** automatisch gesichert |
+| Container verschwunden | Telegram-Hinweis; im Lauf zusätzlich eine Warnung |
+
+Jede Änderung wird nur einmal gemeldet. Abschalten pro Host: `HAI_RESCAN=false` in der Umgebung des Cronjobs.
+
 ## Optionen
 
 `--help`, `--scan` (nur Bericht), `--dry-run` (Bericht + JSON), `--yes`, `--host-name NAME`, `--no-docker`, `--no-scan`, `--update-config`, `--run-now`
