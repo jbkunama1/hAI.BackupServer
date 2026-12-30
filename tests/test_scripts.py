@@ -258,7 +258,7 @@ def test_linux_paths_with_rules_as_archives(svc, env, monkeypatch):
     names = tar_names(cur / ("files" + str(src) + ".tar.gz"))
     assert {"./keep.txt", "./log/new.log", "./we[i]rd*.txt", "./link.service"} <= names
     assert not {"./listsCache", "./listsCache/big.domains", "./pihole-FTL.db", "./log/old.log"} & names
-    assert {n for n in tar_names(cur / ("files" + str(bk) + ".tar.gz")) if n != "./"} == {"./b.tar.gz", "./c.tar.gz"}
+    assert {n for n in tar_names(cur / ("files" + str(bk) + ".tar.gz")) if n not in (".", "./")} == {"./b.tar.gz", "./c.tar.gz"}
     assert str(src) in (cur / "paths_map.txt").read_text()
     # Laufprotokoll liegt auf der Freigabe; zweiter Lauf ersetzt current sauber
     assert len(list((base / "logs").glob("*.log"))) == 1
