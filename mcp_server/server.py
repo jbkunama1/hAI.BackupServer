@@ -18,7 +18,10 @@ API_USER = os.environ.get("BACKUP_API_USER", "admin")
 API_PASSWORD = os.environ.get("BACKUP_API_PASSWORD", "")
 REQUEST_TIMEOUT = float(os.environ.get("BACKUP_API_TIMEOUT", "15"))
 
-mcp = FastMCP("hAI.BackupServer")
+# Port/Host aus MCP_SSE_HOST/MCP_SSE_PORT (Dockerfile: 0.0.0.0:8090); FastMCP-Standard waere 8000
+mcp = FastMCP("hAI.BackupServer",
+              host=os.environ.get("MCP_SSE_HOST", "0.0.0.0"),
+              port=int(os.environ.get("MCP_SSE_PORT", "8090")))
 
 
 def _auth() -> tuple[str, str]:
@@ -106,3 +109,4 @@ if __name__ == "__main__":
     # SSE-Transport: Gateway/Client verbindet sich per URL, z.B.
     # http://<HOST>:8090/sse
     mcp.run(transport="sse")
+
