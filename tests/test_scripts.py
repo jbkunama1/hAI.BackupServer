@@ -30,6 +30,7 @@ mkdir -p "${@: -1}"
 case "$*" in *FSTYPE*) echo "${FAKE_FSTYPE:-cifs}" ;; *) echo "${FAKE_MOUNT_TARGET:-/mnt/nas}" ;; esac
 """,
 "crontab": "#!/bin/bash\nexit 1\n",
+"mount": "#!/bin/bash\nexit 32\n",
 "curl": r"""#!/bin/bash
 LOG="${FAKE_LOG_DIR}/curl.log"
 out=""; url=""; prev=""
@@ -219,20 +220,23 @@ def test_enroll_full_flow(svc, env):
     assert r.returncode == 1 and "Enrollment fehlgeschlagen" in r.stderr
 
 
-def test_linux_paths_with_rules_real_rsync(svc, env, monkeypatch):
-    """Host ohne Container: Zusatzpfade mit Ausschluss, Altersgrenze und 'nur die N neuesten' (echtes rsync)."""
-    import shutil
+def tar_names(f):
+    import tarfile
+    with tarfile.open(f) as t:
+        return {m.name for m in t.getmembers()}
+
+
+def test_linux_paths_with_rules_as_archives(svc, env, monkeypatch):
+    """Host ohne Container: Zusatzpfade als tar.gz mit Ausschluss, Altersgrenze, 'nur die N neuesten' und Symlinks."""
     import time
     import validation
-    if not shutil.which("rsync", path=os.defpath + ":/usr/bin"):
-        pytest.skip("rsync nicht installiert")
     monkeypatch.setattr(validation, "EXTRA_FORBIDDEN_TOP", {"proc", "sys", "dev", "run"})   # tmp_path liegt unter /tmp
     e, tmp = env
-    (tmp / "bin" / "rsync").unlink()                                   # echtes rsync verwenden
     src, bk = tmp / "src", tmp / "bk"
     for f in ["keep.txt", "listsCache/big.domains", "pihole-FTL.db", "log/old.log", "log/new.log", "we[i]rd*.txt"]:
         (src / f).parent.mkdir(parents=True, exist_ok=True)
         (src / f).write_text(f)
+    (src / "link.service").symlink_to("/lib/systemd/system/x.service")   # auf CIFS frueher Fehler
     old = time.time() - 200 * 86400
     os.utime(src / "log" / "old.log", (old, old))
     bk.mkdir()
@@ -244,23 +248,26 @@ def test_linux_paths_with_rules_real_rsync(svc, env, monkeypatch):
         {"path": str(bk), "keep_newest": ["./:2"]}]}))
     p = tmp / "b.sh"
     text = svc.render_script("5")
-    assert "command -v docker >/dev/null 2>&1 || fatal" not in text
+    assert "command -v docker >/dev/null 2>&1 || fatal" not in text and "rsync" not in text
     p.write_text(text)
     r = subprocess.run(["bash", str(p)], env=e, capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
     assert reports(tmp)[-1]["status"] == "ok", reports(tmp)[-1]
-    cur = Path(svc.cfg()["nas_base_path"]) / "highfish5" / "current"
-    d = cur / ("files" + str(src))
-    assert (d / "keep.txt").exists() and (d / "log" / "new.log").exists() and (d / "we[i]rd*.txt").exists()
-    assert not (d / "listsCache").exists() and not (d / "pihole-FTL.db").exists() and not (d / "log" / "old.log").exists()
-    b = cur / ("files" + str(bk))
-    assert sorted(x.name for x in b.iterdir()) == ["b.tar.gz", "c.tar.gz"]
-    # Bereits im Ziel liegende, jetzt ausgeschlossene Dateien werden entfernt
-    (d / "listsCache").mkdir()
-    (d / "listsCache" / "stale").write_text("x")
-    r = subprocess.run(["bash", str(p)], env=e, capture_output=True, text=True)
-    assert r.returncode == 0 and not (d / "listsCache").exists()
+    base = Path(svc.cfg()["nas_base_path"]) / "highfish5"
+    cur = base / "current"
+    names = tar_names(cur / ("files" + str(src) + ".tar.gz"))
+    assert {"./keep.txt", "./log/new.log", "./we[i]rd*.txt", "./link.service"} <= names
+    assert not {"./listsCache", "./listsCache/big.domains", "./pihole-FTL.db", "./log/old.log"} & names
+    assert {n for n in tar_names(cur / ("files" + str(bk) + ".tar.gz")) if n != "./"} == {"./b.tar.gz", "./c.tar.gz"}
     assert str(src) in (cur / "paths_map.txt").read_text()
+    # Laufprotokoll liegt auf der Freigabe; zweiter Lauf ersetzt current sauber
+    assert len(list((base / "logs").glob("*.log"))) == 1
+    (cur / "stale").write_text("x")
+    time.sleep(1.1)
+    r = subprocess.run(["bash", str(p)], env=e, capture_output=True, text=True)
+    assert r.returncode == 0 and not (cur / "stale").exists()
+    assert not (base / "previous").exists() and not (base / ".current.part").exists()
+    assert len(list((base / "logs").glob("*.log"))) == 2
 
 
 def make_root(root):
@@ -327,4 +334,3 @@ def test_enroll_help_and_unknown_option(svc, env):
     s.write_text(svc.render_enroll())
     assert subprocess.run(["bash", str(s), "--help"], env=e, capture_output=True, text=True).returncode == 0
     assert subprocess.run(["bash", str(s), "--bogus"], env=e, capture_output=True, text=True).returncode == 2
-

@@ -6,14 +6,16 @@
 
 Jeder Host schreibt nach `/mnt/highfishNAS25/Sicherung/<name>_<ip>/current/`. Das ist die Samba-Freigabe `highfishNAS25` auf ssh26, die dort auf `/mnt/USBHDD_SERVERBACKUP` liegt. Mit aktivierter Versionierung heißt der Ordner nicht `current`, sondern nach dem Zeitstempel des Laufs.
 
+Ordner werden als `tar.gz` gesichert, je Ordner ein Archiv. So bleiben Symlinks, Rechte und Eigentümer erhalten, auch auf einer Samba-Freigabe. Neben `current/` liegt `logs/` mit dem Protokoll der letzten 30 Läufe. `previous/` gibt es nur, wenn der letzte Lauf Fehler hatte: Das ist der Stand davor.
+
 | Inhalt | Bedeutung |
 |---|---|
-| `paths_map.txt` | Zuordnung Backup-Ordner ← Originalpfad, zuerst lesen |
-| `<container>_data`, `<container>_data_2` … | Datenordner eines Containers |
+| `paths_map.txt` | Zuordnung Archiv ← Originalpfad, zuerst lesen |
+| `<container>_data.tar.gz`, `<container>_data_2.tar.gz` … | Datenordner eines Containers |
 | `<container>_image.tar.gz` | Image-Export, nur bei lokal gebauten Images |
 | `<container>_image.txt` | Image-Name, z. B. `ghcr.io/jbkunama1/hai.epg:latest`, zum erneuten Pullen |
 | `<container>_dump_*.sql.gz` | `pg_dumpall` eines Postgres-Containers |
-| `files/<pfad>` | Pfade ohne Docker, z. B. `files/etc`, `files/opt/fhem` |
+| `files/<pfad>.tar.gz` | Pfade ohne Docker, z. B. `files/etc.tar.gz`, `files/opt/fhem.tar.gz` |
 | `db_mariadb.sql.gz`, `db_postgres.sql.gz` | Dumps lokaler Datenbanken |
 | `system/` | Paketliste, aktivierte Dienste, Platten, `docker ps` |
 | `my_crontab_<ID>.backup` | Crontab von root |
@@ -31,7 +33,7 @@ gunzip -c "$B/<container>_image.tar.gz" | docker load
 
 # Daten zurückspielen: Container vorher stoppen
 docker stop <container>
-rsync -a --delete "$B/<container>_data/" <originalpfad>/
+tar -xzpf "$B/<container>_data.tar.gz" -C <originalpfad>/
 docker start <container>
 ```
 
@@ -40,10 +42,10 @@ Am einfachsten startest du den Stack danach wieder über Portainer (Git-Stack, P
 ## 2. Pfade ohne Docker wiederherstellen
 
 ```bash
-# Erst prüfen, dann zurückspielen. /etc nie blind komplett überschreiben, sondern gezielt einzelne Ordner.
-rsync -a --dry-run --itemize-changes "$B/files/opt/fhem/" /opt/fhem/
-rsync -a "$B/files/opt/fhem/" /opt/fhem/
-rsync -a "$B/files/etc/samba/" /etc/samba/
+# Erst ansehen, dann zurückspielen. /etc nie blind komplett überschreiben, sondern gezielt einzelne Ordner.
+tar -tzvf "$B/files/opt/fhem.tar.gz" | less
+tar -xzpf "$B/files/opt/fhem.tar.gz" -C /opt/fhem/
+tar -xzpf "$B/files/etc.tar.gz" -C /etc/ ./samba        # nur /etc/samba
 ```
 
 Ausgeschlossene Inhalte wie `listsCache/`, die FTL-Datenbank von Pi-hole oder FHEM-Logs älter als 90 Tage sind bewusst nicht im Backup. Pi-hole lädt die Listen mit `pihole -g` neu.
@@ -67,9 +69,8 @@ apt-mark manual $(cat "$B/system/packages-manual.txt")    # oder: dpkg --set-sel
 crontab "$B/my_crontab_<ID>.backup"
 ```
 
-Danach `fstab` aus `files/etc/fstab` übernehmen. Dabei vor allem die NAS-Zeile für `/mnt/highfishNAS25` einrichten und anschließend mit `enroll.sh` den Host erneut registrieren. Wegen der `machine-id` kann der Host dabei eine neue ID erhalten.
+Danach `fstab` aus `files/etc.tar.gz` übernehmen (`tar -xzf "$B/files/etc.tar.gz" -O ./fstab`). Dabei vor allem die NAS-Zeile für `/mnt/highfishNAS25` einrichten und anschließend mit `enroll.sh` den Host erneut registrieren. Wegen der `machine-id` kann der Host dabei eine neue ID erhalten.
 
 ## 5. Restore-Test
 
 Mindestens einmal pro Quartal auf einem Testgerät einen echten Restore durchspielen. Ein „OK“ im Dashboard heißt nur, dass alle konfigurierten Schritte fehlerfrei liefen. Ob die Daten wirklich zurückkommen, zeigt erst ein Restore-Test.
-
