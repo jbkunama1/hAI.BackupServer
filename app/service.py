@@ -1,6 +1,7 @@
 """Geschaeftslogik (framework-frei, daher unabhaengig von FastAPI testbar)."""
 import hashlib
 import json
+import re
 import secrets
 import time
 from datetime import datetime, timedelta, timezone
@@ -15,6 +16,8 @@ from models import ContainerConfig, DbContainerConfig, HostConfig, PathConfig, R
 from store import Store, now_iso, parse_iso
 
 REPORT_STATUS = {"running", "ok", "warning", "error"}
+LEGACY_SRC_RE = re.compile(r"^/etc/cron\.d/[A-Za-z0-9._-]{1,64}$")
+LEGACY_SCRIPT_RE = re.compile(r"^/(?!.*\.\.)[A-Za-z0-9._/@+-]{1,200}$")
 
 
 class NotFound(LookupError):
@@ -133,6 +136,7 @@ class Service:
                 host.created_at, host.monitoring_paused = exists.created_at, exists.monitoring_paused
                 host.inventory, host.inventory_at = exists.inventory, exists.inventory_at
                 host.known_containers = exists.known_containers
+                host.legacy, host.legacy_cleanup = exists.legacy, exists.legacy_cleanup
             cs.upsert_host(cfg, host)
         self.config.update(fn)
         self.store.audit(actor, "host_save", host.host_id)
@@ -283,6 +287,7 @@ class Service:
             except v.ValidationError:
                 pass
         inventory = self.clean_inventory(payload.get("inventory") or [])
+        legacy = self.clean_legacy(payload.get("legacy"))
         result = {}
 
         def fn(cfg):
@@ -309,14 +314,22 @@ class Service:
                 if inventory or not docker:
                     host.inventory, host.inventory_at = inventory, now_iso()
                 host.known_containers = sorted(known | seen)
+                new_legacy = []
+                if legacy is not None:
+                    old_l = {(x.get("source"), x.get("cron")) for x in host.legacy}
+                    new_legacy = [x["cron"] for x in legacy if (x["source"], x["cron"]) not in old_l]
+                    host.legacy = legacy
+                    if not legacy:
+                        host.legacy_cleanup = False
                 cs.upsert_host(cfg, host.validate())
                 result.update(host_name=host.host_name, added_containers=added,
                               new_containers=[c.name for c in new if c.name not in added],
-                              new_paths=new_paths, gone_containers=gone, rejected=rejected)
+                              new_paths=new_paths, gone_containers=gone, rejected=rejected,
+                              legacy=new_legacy, cleanup_legacy=bool(host.legacy_cleanup and host.legacy))
                 return True
             raise NotFound(f"Host-ID {host_id} nicht konfiguriert")
         self.config.update(fn)
-        changes = {k: result[k] for k in ("added_containers", "new_containers", "new_paths", "gone_containers")}
+        changes = {k: result[k] for k in ("added_containers", "new_containers", "new_paths", "gone_containers", "legacy")}
         if any(changes.values()):
             digest = hashlib.sha256(json.dumps(changes, sort_keys=True).encode()).hexdigest()[:40]
             self.store.add_event("inventory_new", host_id, f"inv-{host_id}-{digest}"[:64],
@@ -325,6 +338,68 @@ class Service:
                              f"neu={len(result['new_containers'])} aufgenommen={len(result['added_containers'])} "
                              f"pfade={len(result['new_paths'])} weg={len(result['gone_containers'])}")
         return result
+
+    # ---- Alte Backup-Scripte/Cronjobs auf Clients ------------------------
+    @staticmethod
+    def clean_legacy(items) -> Optional[List[dict]]:
+        """None = Client hat nichts gemeldet (aeltere Scriptversion) -> Bestand behalten."""
+        if items is None or not isinstance(items, list):
+            return None
+        out, seen = [], set()
+        for it in items[:50]:
+            if not isinstance(it, dict):
+                continue
+            src = str(it.get("source") or "")
+            cron = "".join(ch for ch in str(it.get("cron") or "") if ch.isprintable()).strip()[:300]
+            script = str(it.get("script") or "")
+            if not cron or not (src == "crontab" or LEGACY_SRC_RE.match(src)):
+                continue
+            if script and not LEGACY_SCRIPT_RE.match(script):
+                script = ""
+            if (src, cron) in seen:
+                continue
+            seen.add((src, cron))
+            out.append({"source": src, "cron": cron, "script": script})
+        return out
+
+    def set_legacy_cleanup(self, host_id: str, on: bool, actor: str) -> None:
+        def fn(cfg):
+            for h in cfg.get("hosts") or []:
+                if str(h.get("host_id")) == host_id:
+                    if on and not h.get("legacy"):
+                        raise v.ValidationError("Für diesen Host sind keine alten Scripte gemeldet.")
+                    if on:
+                        h["legacy_cleanup"] = True
+                    else:
+                        h.pop("legacy_cleanup", None)
+                    return True
+            raise NotFound(f"Host-ID {host_id} nicht konfiguriert")
+        self.config.update(fn)
+        self.store.audit(actor, "legacy_cleanup_on" if on else "legacy_cleanup_off", host_id)
+
+    def legacy_done(self, host_id: str, payload: dict) -> dict:
+        """Client meldet: alte Scripte gesichert und entfernt."""
+        archive = str(payload.get("archive") or "")[:200]
+        removed = [str(x)[:200] for x in (payload.get("removed") or [])[:50]]
+        ok = bool(payload.get("ok"))
+        name = {}
+
+        def fn(cfg):
+            for h in cfg.get("hosts") or []:
+                if str(h.get("host_id")) == host_id:
+                    name["n"] = h.get("host_name", host_id)
+                    if ok:
+                        h.pop("legacy_cleanup", None)
+                        h.pop("legacy", None)
+                    return True
+            raise NotFound(f"Host-ID {host_id} nicht konfiguriert")
+        self.config.update(fn)
+        self.store.audit(f"host:{host_id}", "legacy_cleanup_done" if ok else "legacy_cleanup_failed", host_id,
+                         f"archiv={archive} entfernt={len(removed)}")
+        key = hashlib.sha256(f"{host_id}|{archive}|{ok}".encode()).hexdigest()[:40]
+        self.store.add_event("cleanup_done", host_id, f"lc-{key}", {
+            "host_name": name.get("n", host_id), "ok": ok, "archive": archive, "removed": removed})
+        return {"status": "ok"}
 
     @staticmethod
     def clean_inventory(items) -> List[dict]:
@@ -426,3 +501,28 @@ class Service:
         st["hours"] = hours
         return st
 
+
+    # ---- Aufraeumen auf dem Backup-Ziel ------------------------------------
+    def dest_names(self) -> List[str]:
+        return [h.dest_name or h.host_name for h in cs.get_hosts(self.cfg())]
+
+    def cleanup_overview(self, cleaner, sizes: bool = True) -> dict:
+        hosts = cs.get_hosts(self.cfg())
+        return {
+            "available": bool(cleaner and cleaner.available()),
+            "items": cleaner.plan(self.dest_names(), sizes=sizes) if cleaner and cleaner.available() else [],
+            "legacy": [{"host_id": h.host_id, "host_name": h.host_name, "items": h.legacy,
+                        "cleanup": h.legacy_cleanup} for h in hosts if h.legacy],
+        }
+
+    def cleanup_apply(self, cleaner, ids: List[str], actor: str) -> List[dict]:
+        if not cleaner or not cleaner.available():
+            raise v.ValidationError("Backup-Ziel ist im Server nicht eingehängt (BACKUP_ROOT).")
+        ids = [str(i) for i in ids if re.fullmatch(r"[0-9a-f]{12}", str(i))]
+        if not ids:
+            raise v.ValidationError("Nichts ausgewählt.")
+        res = cleaner.apply(ids, self.dest_names())
+        for r in res:
+            self.store.audit(actor, f"cleanup_{r['action']}" + ("" if r["ok"] else "_failed"), r["path"],
+                             r.get("target") or r.get("error", ""))
+        return res

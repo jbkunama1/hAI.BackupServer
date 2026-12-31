@@ -28,6 +28,7 @@
 | 🐧 Linux-Hosts | Pfade ohne Docker (`/etc`, `/opt/*`, `/home/*`, `/root`), lokale MariaDB/PostgreSQL-Dumps, Paketliste und Systeminfo |
 | 🔎 Scan | `enroll.sh --scan` untersucht den Host und schlägt vor, was gesichert werden sollte; Auswahl per Häkchen im Adminmenü |
 | 🔁 Nachscan | Jeder Lauf meldet Container und neue Ordner; neue Container werden automatisch mitgesichert (abschaltbar), neue Pfade und verschwundene Container per Telegram gemeldet |
+| 🧹 Aufräumen | Alte NAS-Ordner in `name_ip/alt_…` übernehmen, `previous/` und alten Altbestand löschen, alte Backup-Scripte/Cronjobs auf Clients sichern und entfernen – alles nur nach Bestätigung (Web, Telegram, highfish-menu) |
 | ✂️ Regeln | `!muster` ausschließen, `~log/:90` nur die letzten 90 Tage, `#ordner/:2` nur die 2 neuesten Dateien |
 | 🛡️ Schutz | Abbruch ohne NAS-Mount, Lock gegen Überlappung, Warnung statt falschem „OK“ |
 | 📊 Monitoring | Läufe mit Historie, Zustände (OK, Warnung, Fehler, überfällig, unklar, pausiert) |
@@ -161,6 +162,19 @@ Jeder Lauf meldet Start und Ergebnis per HTTP (nicht über das NAS). Zustellprob
 | ⏸️ Pausiert | Wartungsmodus |
 
 Details und Grenzen: [Monitoring](docs/MONITORING.md).
+
+## 🧹 Aufräumen
+
+Seite **Aufräumen** im Web, Menüpunkt **🧹 Aufräumen** im Telegram-Bot und `highfish-backupserver` auf ssh28. Es wird nie ohne Bestätigung verschoben oder gelöscht; jede Aktion steht im Audit-Log.
+
+| Vorschlag | Wann | Aktion |
+|---|---|---|
+| Alten Ordner übernehmen | z. B. `highfish_11`, sobald genau ein eingerichtetes Gerät auf `_11` endet | verschieben nach `<name_ip>/alt_highfish_11` |
+| Zwischenstand löschen | `previous/` älter als 7 Tage | löschen |
+| Altbestand löschen | `alt_*` 180 Tage nach der Übernahme | löschen |
+| Alte Scripte auf Clients | Nachscan findet Backup-Cronjobs außerhalb von hAI.BackupServer | beim nächsten Lauf: Scripte, Crontab und Cron-Dateien als `alt_client_<zeit>.tar.gz` sichern, Cronjobs auskommentieren, Scripte löschen |
+
+Dafür hängt der Orchestrator das Backup-Ziel (`BACKUP_ROOT`, Standard `/mnt/highfishNAS25/Sicherung`) unter `/backup` ein. Der Tagesdigest nennt offene Vorschläge.
 
 ## 🤖 Telegram-Bot (optional)
 

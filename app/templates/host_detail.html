@@ -34,6 +34,14 @@ sudo bash bootstrap.sh --run-now</pre>
 </tbody></table></div>
 <button class="btn" type="submit">Auswahl übernehmen</button></form></div>
 {% endif %}
+{% if host.legacy %}
+<div class="card"><h3>Alte Backup-Scripte auf dem Gerät</h3>
+<ul>{% for it in host.legacy %}<li><code class="inline">{{ it.cron }}</code>{% if it.script %} → <code class="inline">{{ it.script }}</code>{% endif %} <span class="muted">({{ it.source }})</span></li>{% endfor %}</ul>
+<form method="post" action="/hosts/{{ host.host_id }}/legacy"><input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="on" value="{{ '0' if host.legacy_cleanup else '1' }}">
+<button class="btn {{ 'secondary' if host.legacy_cleanup else '' }}" type="submit">{{ 'Aufräumen abbrechen' if host.legacy_cleanup else 'Beim nächsten Lauf sichern und entfernen' }}</button></form>
+<p class="muted">Gesichert wird nach <code class="inline">alt_client_&lt;datum&gt;.tar.gz</code> im Zielordner, dann werden die Cronjobs auskommentiert und die Scripte gelöscht.</p></div>
+{% endif %}
 <h3>Letzte Läufe</h3>
 <div class="tablewrap"><table><thead><tr><th>Zeit</th><th>Status</th><th>Dauer</th><th>Größe</th><th>Meldung</th></tr></thead><tbody>
 {% for r in runs %}<tr><td>{{ r.first_seen_at|fmt_ts }}</td><td><span class="pill {{ {'ok':'ok','warning':'warn','error':'err','running':'info'}.get(r.status,'muted') }}">{{ r.status|upper }}</span></td>

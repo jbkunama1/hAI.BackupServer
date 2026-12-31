@@ -174,6 +174,86 @@ scan_forbidden() {
   esac
   return 1
 }
+# Alte Backup-Cronjobs ausserhalb von hAI.BackupServer finden.
+# Ausgabe je Treffer: "quelle<TAB>cronzeile<TAB>script" (quelle = crontab oder /etc/cron.d/<datei>)
+LEGACY_CRON_D="${HAI_CRON_D:-/etc/cron.d}"
+LEGACY_CLEANUP=false
+legacy_scan() {
+  local f src l s
+  {
+    crontab -l 2>/dev/null | sed 's/^/crontab\t/'
+    for f in "$LEGACY_CRON_D"/*; do
+      [ -f "$f" ] || continue
+      case "${f##*/}" in hai-backup-*|*.dpkg-*|.placeholder) continue ;; esac
+      sed "s|^|/etc/cron.d/${f##*/}\t|" "$f"
+    done
+  } | while IFS=$'\t' read -r src l; do
+    case "$l" in ''|'#'*) continue ;; esac
+    printf '%s' "$l" | grep -Eq '^[A-Za-z_][A-Za-z0-9_]*=' && continue
+    printf '%s' "$l" | grep -Eiq 'backup' || continue
+    printf '%s' "$l" | grep -Eq 'hai-backup|/opt/backup/full_backup_' && continue
+    s="$(printf '%s' "$l" | grep -oE '/[A-Za-z0-9._/@+-]+\.sh' | head -n1 || true)"
+    case "$s" in /opt/backup/*) s="" ;; esac
+    printf '%s\t%s\t%s\n' "$src" "$l" "$s"
+  done
+}
+
+# Nach Freigabe im Server: alte Scripte + Crontab sichern, Cronjobs auskommentieren, Scripte loeschen
+legacy_cleanup() {
+  [ "$LEGACY_CLEANUP" = "true" ] && [ "$NAS_OK" = "true" ] || return 0
+  local list tmpd out src l s f name rel=() nrel=0 removed="" ok=false pre="# deaktiviert (hAI.BackupServer): "
+  list="$(legacy_scan)"
+  if [ -z "$list" ]; then
+    LEGACY_RESULT='{"ok":true,"archive":"","removed":[]}'; legacy_report; return 0
+  fi
+  log "Raeume alte Backup-Scripte auf"
+  tmpd="$(mktemp -d "${STATE_DIR}/legacy.XXXXXX")" || return 0
+  crontab -l > "${tmpd}/crontab_root.txt" 2>/dev/null || true
+  printf '%s\n' "$list" > "${tmpd}/gefunden.txt"
+  while IFS=$'\t' read -r src l s; do
+    case "$src" in /etc/cron.d/*) cp -f "${LEGACY_CRON_D}/${src##*/}" "${tmpd}/cron.d_${src##*/}" 2>/dev/null || true ;; esac
+    [ -n "$s" ] && [ -f "$s" ] && case " ${rel[*]:-} " in *" ${s#/} "*) ;; *) rel+=("${s#/}"); nrel=$((nrel + 1)) ;; esac
+  done <<< "$list"
+  name="alt_client_$(date +%Y-%m-%d_%H-%M-%S).tar.gz"
+  out="${BACKUP_DEST}/${name}"
+  if [ "$nrel" -gt 0 ]; then
+    tar -czf "${out}.part" -C "$tmpd" . -C / "${rel[@]}"
+  else
+    tar -czf "${out}.part" -C "$tmpd" .
+  fi
+  if [ $? -eq 0 ] && mv -f "${out}.part" "$out"; then
+    ok=true
+    # Cronjobs auskommentieren (exakt die gemeldeten Zeilen)
+    printf '%s\n' "$list" | awk -F'\t' '$1=="crontab"{print $2}' > "${tmpd}/zeilen"
+    if [ -s "${tmpd}/zeilen" ]; then
+      awk -v pre="$pre" 'NR==FNR{m[$0]=1;next} ($0 in m){print pre $0; next} {print}' "${tmpd}/zeilen" "${tmpd}/crontab_root.txt" \
+        | crontab - || { ok=false; note_warn "Crontab konnte nicht angepasst werden"; }
+    fi
+    for src in $(printf '%s\n' "$list" | awk -F'\t' '$1 ~ /^\/etc\/cron\.d\//{print $1}' | sort -u); do
+      printf '%s\n' "$list" | awk -F'\t' -v s="$src" '$1==s{print $2}' > "${tmpd}/zeilen"
+      f="${LEGACY_CRON_D}/${src##*/}"
+      awk -v pre="$pre" 'NR==FNR{m[$0]=1;next} ($0 in m){print pre $0; next} {print}' "${tmpd}/zeilen" "$f" > "${tmpd}/neu" \
+        && cat "${tmpd}/neu" > "$f" || { ok=false; note_warn "Cron-Datei ${f} konnte nicht angepasst werden"; }
+    done
+    if [ "$ok" = "true" ]; then
+      [ "$nrel" -gt 0 ] && for s in "${rel[@]}"; do
+        rm -f -- "/${s}" && removed="${removed:+$removed,}\"$(json_escape "/${s}")\""
+      done
+      log "Alte Scripte gesichert (${name}) und entfernt: ${nrel}"
+    fi
+  else
+    rm -f "${out}.part"
+    note_warn "Alte Scripte konnten nicht gesichert werden - nichts entfernt"
+  fi
+  rm -rf "$tmpd"
+  LEGACY_RESULT="{\"ok\":${ok},\"archive\":\"$(json_escape "$name")\",\"removed\":[${removed}]}"
+  legacy_report
+}
+legacy_report() {
+  curl -fsS -m 15 -H "X-Host-Token: ${HOST_TOKEN}" -H 'Content-Type: application/json' \
+    --data-binary "$LEGACY_RESULT" "${ORCH_URL}/api/hosts/${HOST_ID}/legacy_done" >/dev/null 2>&1 || true
+}
+
 report_inventory() {
   [ "$ENABLE_RESCAN" = "true" ] || return 0
   local cj="" pj="" ij="" name image digests save paths src typ dst ex md d b kb f
@@ -212,11 +292,17 @@ report_inventory() {
     printf '%s' "$kb" | grep -Eq '^[0-9]+$' || kb=0
     ij="${ij:+$ij,}{\"path\":\"$(json_escape "$d")\",\"kind\":\"$(case "$d" in /opt/*) echo opt;; /srv/*) echo srv;; *) echo home;; esac)\",\"size_kb\":${kb},\"recommended\":true,\"note\":\"Nachscan\"}"
   done
+  local lj="" lsrc lline lscript
+  while IFS=$'\t' read -r lsrc lline lscript; do
+    [ -n "$lsrc" ] || continue
+    lj="${lj:+$lj,}{\"source\":\"$(json_escape "$lsrc")\",\"cron\":\"$(json_escape "$lline")\",\"script\":\"$(json_escape "$lscript")\"}"
+  done < <(legacy_scan)
   f="$(mktemp "${STATE_DIR}/inv.XXXXXX" 2>/dev/null)" || return 0
-  printf '{"docker":%s,"containers":[%s],"postgres_containers":[%s],"inventory":[%s]}' "$docker_ok" "$cj" "$pj" "$ij" > "$f"
+  printf '{"docker":%s,"containers":[%s],"postgres_containers":[%s],"inventory":[%s],"legacy":[%s]}' "$docker_ok" "$cj" "$pj" "$ij" "$lj" > "$f"
   if curl -fsS -m 30 -H "X-Host-Token: ${HOST_TOKEN}" -H 'Content-Type: application/json' \
        --data-binary "@${f}" "${ORCH_URL}/api/hosts/${HOST_ID}/inventory" -o "${f}.out" 2>/dev/null; then
     log "Nachscan gemeldet: $(tr -d '\n' < "${f}.out" | cut -c1-300)"
+    grep -Eq '"cleanup_legacy": *true' "${f}.out" && LEGACY_CLEANUP=true
   else
     log "Hinweis: Nachscan konnte nicht gemeldet werden (Server nicht erreichbar)"
   fi
@@ -454,6 +540,7 @@ backup_main() {
     RUN_DEST="${BACKUP_DEST}/current"
     [ "$FAILED" -eq 0 ] && rm -rf "${BACKUP_DEST}/previous"
   fi
+  legacy_cleanup
   if [ "$ENABLE_VERSIONING" = "true" ]; then
     log "Bereinige alte Versionen (behalte ${VERSION_KEEP_COUNT})"
     ( cd "$BACKUP_DEST" && ls -1dt ./20*/ 2>/dev/null | tail -n +$((VERSION_KEEP_COUNT + 1)) | xargs -r rm -rf -- ) || note_warn "Versionsbereinigung fehlgeschlagen"

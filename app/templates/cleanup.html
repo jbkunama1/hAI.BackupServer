@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}Aufräumen · hAI.BackupServer{% endblock %}
+{% block content %}
+<h2>🧹 Aufräumen</h2>
+<p class="muted">Hier wird nichts automatisch gelöscht. Angehakte Punkte werden erst nach „Ausführen“ erledigt und im Audit-Log festgehalten.</p>
+{% if results %}
+<div class="card"><h3>Ergebnis</h3><ul>
+{% for r in results %}<li>{{ '✅' if r.ok else '⚠️' }} {{ r.label }}: <code class="inline">{{ r.path }}</code>{% if r.target %} → <code class="inline">{{ r.target }}</code>{% endif %}{% if r.error %} – {{ r.error }}{% endif %}</li>{% endfor %}
+</ul></div>
+{% endif %}
+<div class="card"><h3>Backup-Ziel</h3>
+{% if not o.available %}
+<p class="muted">Das Backup-Ziel ist im Server nicht eingehängt (<code class="inline">{{ root }}</code>). In der Compose-Datei ist dafür <code class="inline">BACKUP_ROOT</code> vorgesehen.</p>
+{% elif not o["items"] %}
+<p class="muted">Nichts zu tun. Alte Ordner werden übernommen, sobald ihr Gerät eingerichtet ist (gleiche IP-Endziffer). <code class="inline">previous</code> wird nach 7 Tagen, Altbestand <code class="inline">alt_*</code> nach 180 Tagen vorgeschlagen.</p>
+{% else %}
+<form method="post" action="/cleanup"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="tablewrap"><table><thead><tr><th></th><th>Aktion</th><th>Pfad</th><th>Ziel</th><th>Größe</th><th>Alter</th><th>Hinweis</th></tr></thead><tbody>
+{% for it in o["items"] %}<tr><td><input type="checkbox" name="id" value="{{ it.id }}"></td><td>{{ it.label }}</td>
+<td><code class="inline">{{ it.path }}</code></td><td>{% if it.target %}<code class="inline">{{ it.target }}</code>{% else %}<span class="muted">löschen</span>{% endif %}</td>
+<td>{{ it.size_bytes|human_size }}</td><td>{{ it.age_days }} Tage</td><td class="wrap">{{ it.note }}</td></tr>{% endfor %}
+</tbody></table></div>
+<button class="btn" type="submit">Ausgewählte ausführen</button></form>
+{% endif %}
+</div>
+<div class="card"><h3>Alte Scripte auf Clients</h3>
+{% for h in o.legacy %}
+<p><a href="/hosts/{{ h.host_id }}"><strong>{{ h.host_name }}</strong></a> {% if h.cleanup %}<span class="pill warn">wird beim nächsten Lauf aufgeräumt</span>{% endif %}</p>
+<ul>{% for it in h["items"] %}<li><code class="inline">{{ it.cron }}</code>{% if it.script %} → <code class="inline">{{ it.script }}</code>{% endif %} <span class="muted">({{ it.source }})</span></li>{% endfor %}</ul>
+<form method="post" action="/hosts/{{ h.host_id }}/legacy"><input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="on" value="{{ '0' if h.cleanup else '1' }}">
+<button class="btn {{ 'secondary' if h.cleanup else '' }}" type="submit">{{ 'Aufräumen abbrechen' if h.cleanup else 'Beim nächsten Lauf sichern und entfernen' }}</button></form>
+{% else %}
+<p class="muted">Keine alten Backup-Scripte gemeldet. Der Nachscan prüft das bei jedem Lauf.</p>
+{% endfor %}
+<p class="muted">Beim Aufräumen packt das Backup-Script die alten Scripte und die bisherige Crontab als <code class="inline">alt_client_&lt;datum&gt;.tar.gz</code> in den Zielordner des Geräts, kommentiert die Cronjobs aus und löscht dann die Scripte.</p>
+</div>
+{% endblock %}
