@@ -22,6 +22,8 @@ services:
       # des Portainer-Git-Stacks (./app/config waere nach jedem neuen Commit ein neuer, leerer Ordner).
       - ${CONFIG_HOST_DIR:-/opt/hai-backupserver/config}:/app/config
       - generated_scripts:/app/generated
+      # Backup-Ziel aller Hosts: fuer "Aufraeumen" (alte Ordner uebernehmen, alte Staende loeschen)
+      - ${BACKUP_ROOT:-/mnt/highfishNAS25/Sicherung}:/backup:rw
 
   backup-mcp:
     image: ghcr.io/jbkunama1/hai.backupserver-mcp:latest

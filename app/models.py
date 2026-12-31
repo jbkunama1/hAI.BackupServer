@@ -146,6 +146,8 @@ class HostConfig:
     inventory_at: str = ""
     auto_add_containers: bool = False            # neue Container beim Nachscannen automatisch sichern
     known_containers: List[str] = field(default_factory=list)   # schon gesehene Container (auch abgewaehlte)
+    legacy: List[dict] = field(default_factory=list)   # alte Backup-Cronjobs/Scripte auf dem Client (Nachscan)
+    legacy_cleanup: bool = False                       # beim naechsten Lauf sichern und entfernen
 
     @property
     def uses_docker(self) -> bool:
@@ -181,6 +183,10 @@ class HostConfig:
             d["auto_add_containers"] = True
         if self.known_containers:
             d["known_containers"] = list(self.known_containers)
+        if self.legacy:
+            d["legacy"] = list(self.legacy)
+        if self.legacy_cleanup:
+            d["legacy_cleanup"] = True
         return d
 
     def public_dict(self):
@@ -211,6 +217,8 @@ class HostConfig:
             inventory_at=data.get("inventory_at") or "",
             auto_add_containers=bool(data.get("auto_add_containers", False)),
             known_containers=list(data.get("known_containers") or []),
+            legacy=list(data.get("legacy") or []),
+            legacy_cleanup=bool(data.get("legacy_cleanup", False)),
         )
 
     def validate(self) -> "HostConfig":

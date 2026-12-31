@@ -21,6 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 import confstore as cs
+from cleanup import Cleanup
 import ui
 import validation as v
 from models import HostConfig
@@ -42,6 +43,8 @@ svc = Service(
     cs.ConfigStore(CONFIG_DIR / "hosts.yml", CONFIG_DIR / "hosts.yml.example"),
     Store(os.environ.get("DB_PATH", str(CONFIG_DIR / "backupserver.db"))),
     ORCHESTRATOR_HOST, os.environ.get("CRON_SCHEDULE", "0 3 * * *"), ENROLL_TOKEN, GENERATED_DIR)
+
+CLEANER = Cleanup(os.environ.get("BACKUP_ROOT_DIR", "/backup"))
 
 app = FastAPI(title="hAI.BackupServer", version=VERSION)
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
@@ -218,7 +221,13 @@ def api_status(_: str = Depends(require_admin)):
 
 @app.get("/api/digest", summary="Zusammenfassung fuer Tagesdigest", tags=["monitoring"])
 def api_digest(hours: float = 24, _: str = Depends(require_admin)):
-    return svc.digest(hours)
+    d = svc.digest(hours)
+    try:
+        o = svc.cleanup_overview(CLEANER, sizes=False)
+        d["cleanup_pending"] = len(o["items"]) + sum(len(h["items"]) for h in o["legacy"])
+    except OSError:
+        d["cleanup_pending"] = 0
+    return d
 
 
 @app.get("/api/events", summary="Ereignisse (Fehler) fuer den Telegram-Bot", tags=["monitoring"])
@@ -228,6 +237,30 @@ def api_events(after: int = 0, types: str = "run_error", limit: int = 100, actor
     wanted = tuple(t for t in types.split(",") if re.fullmatch(r"[a-z_]{1,30}", t)) or ("run_error",)
     return {"events": svc.store.events_after(after, wanted, min(limit, 200))}
 
+
+
+# ------------------------------------------------------------- Aufraeumen --
+@app.post("/api/hosts/{host_id}/legacy_done", summary="Client meldet: alte Scripte gesichert und entfernt", tags=["cleanup"])
+def api_legacy_done(host_id: str, payload: dict, _: str = Depends(host_or_admin)):
+    return svc.legacy_done(host_id, payload)
+
+
+@app.post("/api/hosts/{host_id}/legacy_cleanup", summary="Alte Scripte beim naechsten Lauf aufraeumen (an/aus)",
+          tags=["cleanup"], dependencies=[Depends(require_xhr)])
+def api_legacy_cleanup(host_id: str, payload: dict, actor: str = Depends(require_admin)):
+    svc.set_legacy_cleanup(host_id, bool(payload.get("on", True)), actor)
+    return {"status": "ok", "on": bool(payload.get("on", True))}
+
+
+@app.get("/api/cleanup", summary="Aufraeum-Vorschlaege (Backup-Ziel und Clients)", tags=["cleanup"])
+def api_cleanup(sizes: bool = True, _: str = Depends(require_admin)):
+    return svc.cleanup_overview(CLEANER, sizes)
+
+
+@app.post("/api/cleanup", summary="Bestaetigte Aufraeum-Vorschlaege ausfuehren", tags=["cleanup"],
+          dependencies=[Depends(require_xhr)])
+def api_cleanup_apply(payload: dict, actor: str = Depends(require_admin)):
+    return {"results": svc.cleanup_apply(CLEANER, list(payload.get("ids") or []), actor)}
 
 @app.get("/healthz", summary="Docker-Healthcheck ohne Login", tags=["system"], include_in_schema=False)
 def healthz():
@@ -358,3 +391,26 @@ async def delete_form(request: Request, host_id: str, user: str = Depends(requir
     svc.delete_host(host_id, user)
     return RedirectResponse("/", status_code=303)
 
+
+
+@app.get("/cleanup")
+def cleanup_page(request: Request, user: str = Depends(require_admin)):
+    return page(request, "cleanup.html", user, "cleanup", o=svc.cleanup_overview(CLEANER), results=None,
+                root=str(CLEANER.root))
+
+
+@app.post("/cleanup")
+async def cleanup_form(request: Request, user: str = Depends(require_admin)):
+    form = await request.form()
+    check_csrf(user, str(form.get("csrf", "")))
+    res = svc.cleanup_apply(CLEANER, [str(i) for i in form.getlist("id")], user)
+    return page(request, "cleanup.html", user, "cleanup", o=svc.cleanup_overview(CLEANER), results=res,
+                root=str(CLEANER.root))
+
+
+@app.post("/hosts/{host_id}/legacy")
+async def legacy_form(request: Request, host_id: str, user: str = Depends(require_admin)):
+    form = dict(await request.form())
+    check_csrf(user, str(form.get("csrf", "")))
+    svc.set_legacy_cleanup(host_id, str(form.get("on", "1")) == "1", user)
+    return RedirectResponse(f"/hosts/{host_id}", status_code=303)

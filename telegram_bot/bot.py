@@ -120,7 +120,7 @@ def kb(rows):
 
 
 MENU = kb([[("📊 Status", "st"), ("🖥️ Hosts", "ho")], [("📰 Digest-Vorschau", "dg"), ("🩺 Health", "he")],
-           [("ℹ️ Hilfe", "hl")]])
+           [("🧹 Aufräumen", "cl"), ("ℹ️ Hilfe", "hl")]])
 BACK = kb([[("⬅️ Menü", "m")]])
 
 
@@ -153,7 +153,31 @@ def fmt_digest(d):
     silent = [h for h in d.get("hosts", []) if h["state"] in ("no_report", "overdue", "unknown")]
     if silent:
         lines.append("\n<b>Keine (aktuelle) Meldung von:</b> " + ", ".join(esc(h["host_name"]) for h in silent))
+    if d.get("cleanup_pending"):
+        lines.append(f"\n🧹 {d['cleanup_pending']} Aufräum-Vorschläge warten auf Bestätigung (/admin → Aufräumen).")
     return "\n".join(lines)
+
+
+CLEAN_ID_RE = re.compile(r"^[0-9a-f]{12}$")
+
+
+def fmt_cleanup(o):
+    """Text + Tastatur fuer das Aufraeum-Menue."""
+    lines, rows = ["<b>🧹 Aufräumen</b>"], []
+    if not o.get("available"):
+        lines.append("Backup-Ziel im Server nicht eingehängt.")
+    for it in o.get("items", [])[:15]:
+        lines.append(f"• {esc(it['label'])}: <code>{esc(it['path'])}</code>"
+                     + (f" → <code>{esc(it['target'])}</code>" if it.get("target") else "") + f" ({it.get('age_days', 0)} Tage)")
+        rows.append([(f"{'📦' if it['action'] == 'adopt' else '🗑️'} {it['path'][:40]}", f"cx:{it['id']}")])
+    for h in o.get("legacy", [])[:10]:
+        lines.append(f"• Alte Scripte auf <b>{esc(h['host_name'])}</b>: {len(h['items'])}"
+                     + (" (vorgemerkt)" if h.get("cleanup") else ""))
+        rows.append([(f"{'↩️ Abbrechen' if h.get('cleanup') else '🧹 Aufräumen'}: {h['host_name'][:30]}",
+                      f"{'lcn' if h.get('cleanup') else 'lc'}:{h['host_id']}")])
+    if len(lines) == 1:
+        lines.append("Nichts zu tun.")
+    return "\n".join(lines), kb(rows + [[("⬅️ Menü", "m")]])
 
 
 def fmt_event(ev):
@@ -168,7 +192,16 @@ def fmt_event(ev):
             lines.append("Neue Pfade – bitte im Adminmenü prüfen: " + ", ".join(esc(x) for x in p["new_paths"][:15]))
         if p.get("gone_containers"):
             lines.append("Nicht mehr vorhanden: " + ", ".join(esc(c) for c in p["gone_containers"]))
+        if p.get("legacy"):
+            lines.append("Alte Backup-Cronjobs gefunden – Aufräumen im Menü: " + "; ".join(esc(x) for x in p["legacy"][:5]))
         return "\n".join(lines)
+    if ev.get("type") == "cleanup_done":
+        name = esc(p.get("host_name") or ev["host_id"])
+        if p.get("ok"):
+            removed = ", ".join(p.get("removed") or []) or "keine Scripte"
+            return (f"🧹 <b>Aufgeräumt auf {name}</b>\nGesichert in {esc(p.get('archive') or '–')}\n"
+                    f"Entfernt: {esc(removed)}")
+        return f"⚠️ <b>Aufräumen auf {name} fehlgeschlagen</b> – nichts gelöscht."
     return (f"🔴 <b>Backup-Fehler</b>: {esc(p.get('host_name') or ev['host_id'])} (ID {esc(ev['host_id'])})\n"
             f"Exit-Code {esc(p.get('exit_code', '?'))} · {esc(ev.get('created_at', ''))}\n{esc(str(p.get('message', ''))[:600])}")
 
@@ -324,6 +357,44 @@ class Bot:
                 h = self.api.get("/api/health")
                 return f"🩺 Server: <b>{esc(h.get('status'))}</b> (v{esc(h.get('version', '?'))})\n{esc(self.web_url)}"
             self.show(cb, self.safe(health), BACK)
+        elif act == "cl":
+            try:
+                self.show(cb, *fmt_cleanup(self.api.get("/api/cleanup", params={"sizes": "false"})))
+            except ApiError:
+                self.show(cb, DOWN, BACK)
+        elif act == "cx" and CLEAN_ID_RE.match(hid):
+            try:
+                it = next((x for x in self.api.get("/api/cleanup", params={"sizes": "false"})["items"] if x["id"] == hid), None)
+            except ApiError:
+                self.show(cb, DOWN, BACK)
+                return
+            if not it:
+                self.show(cb, "Dieser Vorschlag ist nicht mehr aktuell.", kb([[("⬅️ Aufräumen", "cl")]]))
+                return
+            what = f"nach <code>{esc(it['target'])}</code> verschieben" if it["target"] else "<b>endgültig löschen</b>"
+            self.show(cb, f"{esc(it['label'])}:\n<code>{esc(it['path'])}</code> {what}?",
+                      kb([[("✅ Ja", f"cxy:{hid}"), ("❌ Abbrechen", "cl")]]))
+        elif act == "cxy" and CLEAN_ID_RE.match(hid):
+            try:
+                res = self.api.post("/api/cleanup", json={"ids": [hid]}, actor=actor)["results"]
+                txt = "\n".join(f"{'✅' if r['ok'] else '⚠️'} {esc(r['label'])}: {esc(r['path'])}"
+                                + (f" → {esc(r['target'])}" if r.get("target") else "")
+                                + (f" – {esc(r['error'])}" if r.get("error") else "") for r in res) or "Nichts ausgeführt."
+                self.show(cb, txt, kb([[("⬅️ Aufräumen", "cl")]]))
+            except ApiError:
+                self.show(cb, "⚠️ Aktion fehlgeschlagen.", BACK)
+        elif act in ("lc", "lcy", "lcn") and HOST_ID_RE.match(hid):
+            if act == "lc":
+                self.show(cb, f"Alte Backup-Scripte auf <b>{esc(hid)}</b> beim nächsten Lauf sichern "
+                              "(alt_client_…tar.gz), Cronjobs auskommentieren und Scripte löschen?",
+                          kb([[("✅ Ja", f"lcy:{hid}"), ("❌ Abbrechen", "cl")]]))
+                return
+            try:
+                self.api.post(f"/api/hosts/{hid}/legacy_cleanup", json={"on": act == "lcy"}, actor=actor)
+                self.show(cb, "✅ Vorgemerkt – passiert beim nächsten Backup-Lauf." if act == "lcy" else "✅ Abgebrochen.",
+                          kb([[("⬅️ Aufräumen", "cl")]]))
+            except ApiError:
+                self.show(cb, "⚠️ Aktion fehlgeschlagen.", BACK)
         elif act == "hl":
             self.show(cb, "<b>ℹ️ Hilfe</b>\nFehler kommen sofort. Erfolge einmal täglich als Digest. Der Digest nennt auch Hosts ohne Meldung. "
                           "Änderungen (Pausieren, Script generieren) erfordern eine Bestätigung und werden im Audit-Log protokolliert.", BACK)
@@ -359,7 +430,7 @@ class Bot:
 
     def poll_events(self):
         cursor = int(self.state.get("event_cursor", "0"))
-        for ev in self.api.get("/api/events", params={"after": cursor, "types": "run_error,inventory_new"})["events"]:
+        for ev in self.api.get("/api/events", params={"after": cursor, "types": "run_error,inventory_new,cleanup_done"})["events"]:
             self.broadcast(fmt_event(ev), f"event:{ev['id']}")
             self.state.set("event_cursor", ev["id"])
 
