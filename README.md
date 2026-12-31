@@ -231,3 +231,12 @@ Geprüft werden Validierung, SQLite-Speicher (parallele Schreibzugriffe, Migrati
 ## 📄 Lizenz
 
 MIT – siehe [LICENSE](LICENSE). Keine Gewährleistung für Datensicherheit. Ein Backup ist erst durch einen erfolgreichen Restore-Test praktisch überprüft.
+
+## Termux-Geräte (Android)
+
+Termux-Hosts haben kein root und können die Freigabe nicht einhängen. `enroll.sh` erkennt Termux automatisch über `$PREFIX`.
+
+- Das Skript liegt unter `$PREFIX/opt/hai-backup`. Der Zeitplan steht in der Benutzer-Crontab, `crond` wird per `sv-enable crond` aktiviert.
+- Gesichert werden `$HOME` (ohne `llm_models/`, `llama.cpp/`, `go/`, `.cargo/`, `.cache/`, `.npm/`, `storage/`, Logs), `$PREFIX/etc` und `$PREFIX/var/service`. Dazu kommen Paket- und Dienstlisten.
+- Das Skript packt die Sicherung lokal und lädt sie per `POST /api/hosts/{id}/upload` hoch (Host-Token, Kopf `X-Run-Status`). Der Server legt sie unter `<name>_<ip>/current` ab und behält `previous`, bis ein Lauf erfolgreich war.
+- Die Größengrenze stellt die Umgebungsvariable `UPLOAD_MAX_MB` ein (Standard 4096).

@@ -52,6 +52,7 @@ def render_backup_script(host: HostConfig, cfg: dict, orchestrator_host: str) ->
         versioning_keep_count=int(vers.get("keep_count", 5)),
         orchestrator_url=f"http://{orchestrator_host}:8080",
         host_token=host.host_token, auto_update=host.auto_update,
+        platform=host.platform, transport=host.transport,
         generated_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     )
 

@@ -125,13 +125,13 @@ def enroll_script():
 
 
 @app.post("/api/enroll", summary="Host per Enroll-Token registrieren", tags=["enrollment"])
-def api_enroll(payload: dict, format: str = "json", x_enroll_token: Optional[str] = Header(None)):
+def api_enroll(request: Request, payload: dict, format: str = "json", x_enroll_token: Optional[str] = Header(None)):
     if not ENROLL_TOKEN:
         raise HTTPException(503, "Enrollment ist nicht aktiviert (ENROLL_TOKEN nicht gesetzt)")
     if not x_enroll_token or not secrets.compare_digest(x_enroll_token.encode(), ENROLL_TOKEN.encode()):
         time.sleep(1)                      # bremst Durchprobieren
         raise HTTPException(403, "Ungueltiges Enroll-Token")
-    res = svc.enroll(payload, bool(payload.get("update_config")))
+    res = svc.enroll(payload, bool(payload.get("update_config")), request.client.host if request.client else "")
     if format == "env":
         return PlainTextResponse(f"HOST_ID={res['host_id']}\nHOST_TOKEN={res['host_token']}\n"
                                  f"CRON_SCHEDULE={res['cron_schedule']}\n")
@@ -414,3 +414,27 @@ async def legacy_form(request: Request, host_id: str, user: str = Depends(requir
     check_csrf(user, str(form.get("csrf", "")))
     svc.set_legacy_cleanup(host_id, str(form.get("on", "1")) == "1", user)
     return RedirectResponse(f"/hosts/{host_id}", status_code=303)
+
+
+UPLOAD_MAX = int(os.environ.get("UPLOAD_MAX_MB", "4096")) * 1024 * 1024
+
+
+@app.post("/api/hosts/{host_id}/upload", summary="Backup-Archiv hochladen (Geraete ohne Freigabe, z. B. Termux)",
+          tags=["monitoring"])
+async def api_upload(host_id: str, request: Request, x_run_status: str = Header("ok"),
+                     _: str = Depends(host_or_admin)):
+    dest = svc.upload_dest(CLEANER, host_id)
+    tmp = dest / ".upload.tmp"
+    n = 0
+    try:
+        with open(tmp, "wb") as f:
+            async for chunk in request.stream():
+                n += len(chunk)
+                if n > UPLOAD_MAX:
+                    raise HTTPException(413, f"Upload groesser als {UPLOAD_MAX // 1048576} MB")
+                f.write(chunk)
+        if n == 0:
+            raise HTTPException(400, "Leerer Upload")
+        return svc.receive_upload(CLEANER, host_id, tmp, x_run_status != "ok")
+    finally:
+        tmp.unlink(missing_ok=True)
