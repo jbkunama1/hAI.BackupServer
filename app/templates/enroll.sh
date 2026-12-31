@@ -98,8 +98,10 @@ if [ "$USE_DOCKER" = "true" ] && ! command -v docker >/dev/null 2>&1; then
 fi
 
 HOST_NAME="${HOST_NAME_ARG:-$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo termux)}"
-if [ "$IS_TERMUX" = "true" ] && [ -z "$HOST_NAME_ARG" ] && { [ "$HOST_NAME" = "localhost" ] || [ -z "$HOST_NAME" ]; }; then
-  HOST_NAME="termux-$(getprop ro.product.model 2>/dev/null | tr -c "A-Za-z0-9_.\n-" "-" | head -c 40)"
+if [ "$IS_TERMUX" = "true" ] && [ -z "$HOST_NAME_ARG" ]; then  # Android: hostname ohne root fest "localhost"
+  if [ -s "$HOME/.hostname" ]; then HOST_NAME="$(head -n1 "$HOME/.hostname" | tr -d " \r\t")"
+  elif [ "$HOST_NAME" = "localhost" ] || [ -z "$HOST_NAME" ]; then HOST_NAME="termux-$(getprop ro.product.model 2>/dev/null | tr -c "A-Za-z0-9_.\n-" "-" | head -c 40)"
+  fi
 fi
 printf '%s' "$HOST_NAME" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$' || die "Ungueltiger Hostname '${HOST_NAME}' (--host-name verwenden)."
 if [ -r /etc/machine-id ] && [ -s /etc/machine-id ]; then FPR_SRC="$(cat /etc/machine-id)"; else FPR_SRC="$HOST_NAME"; fi

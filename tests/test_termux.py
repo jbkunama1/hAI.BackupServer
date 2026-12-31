@@ -67,15 +67,17 @@ def test_enroll_termux_payload_and_ip_fallback(svc, env, monkeypatch):
     for d in ["llm_models/m", "scripts"]:
         (home / d).mkdir(parents=True)
     (home / "start.sh").write_text("echo")
+    (home / ".hostname").write_text("highfishTERMUX18\n")
     (prefix / "etc").mkdir(parents=True)
     (prefix / "var" / "service" / "crond").mkdir(parents=True)
     s = tmp / "enroll.sh"
     s.write_text(svc.render_enroll())
     e.update(HAI_FORCE_TERMUX="1", HOME=str(home), PREFIX=str(prefix))
     e.pop("HAI_SKIP_ROOT_CHECK")
-    r = subprocess.run(["bash", str(s), "--dry-run", "--host-name", "termux-LE2113"], env=e, capture_output=True, text=True)
+    r = subprocess.run(["bash", str(s), "--dry-run"], env=e, capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
     payload = json.loads([l for l in r.stdout.splitlines() if l.startswith("{")][0])
+    assert payload["host_name"] == "highfishTERMUX18"
     assert payload["platform"] == "termux" and payload["transport"] == "upload" and payload["containers"] == []
     paths = {p["path"]: p for p in payload["extra_paths"]}
     assert set(paths) == {str(home), str(prefix / "etc"), str(prefix / "var" / "service")}
@@ -84,7 +86,7 @@ def test_enroll_termux_payload_and_ip_fallback(svc, env, monkeypatch):
     payload["ip_suffix"] = ""
     res = svc.enroll(payload, client_ip="192.168.178.18")
     h = svc.host(res["host_id"])
-    assert h.platform == "termux" and h.transport == "upload" and h.dest_name == "termux-LE2113_18"
+    assert h.platform == "termux" and h.transport == "upload" and h.dest_name == "highfishTERMUX18_18"
     text = svc.render_script(res["host_id"])
     assert "TRANSPORT=upload" in text and "/var/lib/hai-backup}" in text and "PREFIX" in text
 
