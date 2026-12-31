@@ -276,6 +276,7 @@ if [ "$IS_TERMUX" = "true" ]; then
   mkdir -p "${LOGF%/*}"
   { crontab -l 2>/dev/null | grep -v "hai-backup/full_backup_" || true
     printf '%s bash %s >> %s 2>&1\n' "$CRON_SCHEDULE" "$SCRIPT" "$LOGF"; } | crontab -
+  export SVDIR="${SVDIR:-${PREFIX}/var/service}"   # fehlt bei SSH ohne Login-Shell
   if command -v sv-enable >/dev/null 2>&1; then
     sv-enable crond >/dev/null 2>&1 || true
     sv up crond >/dev/null 2>&1 || true
