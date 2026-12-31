@@ -53,6 +53,17 @@ while [ $# -gt 0 ]; do
 done
 [ "$DRY" = "true" ] && YES=true
 
+# Termux (Android, ohne root): keine Freigabe, keine /etc/cron.d - Sicherung per Upload zum Server
+IS_TERMUX=false
+case "${PREFIX:-}" in */com.termux/*) IS_TERMUX=true ;; esac
+[ "${HAI_FORCE_TERMUX:-0}" = "1" ] && IS_TERMUX=true
+if [ "$IS_TERMUX" = "true" ]; then
+  TARGET_DIR="${HAI_TARGET_DIR:-${PREFIX:-/data/data/com.termux/files/usr}/opt/hai-backup}"
+  USE_DOCKER=false
+  TERMUX_HOME="$HOME"
+  SCAN_ROOT=""   # Termux scannt immer das echte HOME/PREFIX
+fi
+
 die() { echo "FEHLER: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "Benoetigtes Programm fehlt: $1"; }
 json_escape() { printf '%s' "$1" | tr '\n\t\r' '   ' | tr -d '\000-\037' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
@@ -78,14 +89,18 @@ size_kb() {
 human() { local k="${1:-0}"; if [ "$k" -ge 1048576 ]; then echo "$((k / 1048576)) GB"; elif [ "$k" -ge 1024 ]; then echo "$((k / 1024)) MB"; else echo "${k} KB"; fi; }
 active() { command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$1" 2>/dev/null; }
 
-[ "$DRY" = "true" ] || [ "${HAI_SKIP_ROOT_CHECK:-0}" = "1" ] || [ "$(id -u)" -eq 0 ] || die "Bitte als root ausfuehren (sudo)."
-for c in curl tar gzip findmnt sha256sum; do need "$c"; done
+[ "$DRY" = "true" ] || [ "$IS_TERMUX" = "true" ] || [ "${HAI_SKIP_ROOT_CHECK:-0}" = "1" ] || [ "$(id -u)" -eq 0 ] || die "Bitte als root ausfuehren (sudo)."
+if [ "$IS_TERMUX" = "true" ]; then for c in curl tar gzip sha256sum crontab; do need "$c"; done
+else for c in curl tar gzip findmnt sha256sum; do need "$c"; done; fi
 if [ "$USE_DOCKER" = "true" ] && ! command -v docker >/dev/null 2>&1; then
   echo "Hinweis: docker nicht gefunden - Host wird ohne Container gesichert."
   USE_DOCKER=false
 fi
 
-HOST_NAME="${HOST_NAME_ARG:-$(hostname -s)}"
+HOST_NAME="${HOST_NAME_ARG:-$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo termux)}"
+if [ "$IS_TERMUX" = "true" ] && [ -z "$HOST_NAME_ARG" ] && { [ "$HOST_NAME" = "localhost" ] || [ -z "$HOST_NAME" ]; }; then
+  HOST_NAME="termux-$(getprop ro.product.model 2>/dev/null | tr -c "A-Za-z0-9_.\n-" "-" | head -c 40)"
+fi
 printf '%s' "$HOST_NAME" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$' || die "Ungueltiger Hostname '${HOST_NAME}' (--host-name verwenden)."
 if [ -r /etc/machine-id ] && [ -s /etc/machine-id ]; then FPR_SRC="$(cat /etc/machine-id)"; else FPR_SRC="$HOST_NAME"; fi
 FPR="$(printf '%s' "$FPR_SRC" | sha256sum | cut -c1-32)"
@@ -143,17 +158,19 @@ fi
 
 # ------------------------------------------------------------ Host-Scan --
 covered() { local p="$1" c; for c in "${COVERED[@]:-}"; do [ -n "$c" ] && case "$p/" in "$c"/*) return 0 ;; esac; done; return 1; }
-add_item() {  # add_item PFAD ART EMPFOHLEN(j|n) HINWEIS
-  local p="$1" kind="$2" rec="$3" note="$4" kb
+add_item() {  # add_item PFAD ART EMPFOHLEN(j|n) HINWEIS [f = Groesse nicht pruefen]
+  local p="$1" kind="$2" rec="$3" note="$4" force="${5:-}" kb
   [ -e "${SCAN_ROOT}${p}" ] || return 0
   covered "$p" && return 0
   kb="$(size_kb "$p")"; kb="${kb:-0}"
-  if [ "$rec" = "j" ] && [ "$kb" -gt "$BIG_KB" ]; then rec="n"; note="${note:+$note, }gross - bitte pruefen"; fi
+  if [ "$rec" = "j" ] && [ -z "$force" ] && [ "$kb" -gt "$BIG_KB" ]; then rec="n"; note="${note:+$note, }gross - bitte pruefen"; fi
   REPORT+=("$p|$kind|$kb|$rec|$note")
   return 0
 }
 default_rules() {  # Regeln je Pfad (JSON-Teil ohne Klammern)
   case "$1" in
+    "${TERMUX_HOME:-/nie/}")
+      printf '"excludes":["llm_models/","llama.cpp/","go/",".cargo/",".cache/",".npm/",".ollama/models/","storage/","node_modules/","__pycache__/","*.log"]' ;;
     /etc)
       if [ -d "${SCAN_ROOT}/etc/pihole" ]; then printf '"excludes":["pihole/listsCache/","pihole/pihole-FTL.db"]'; fi ;;
     /root|/home/*)
@@ -163,7 +180,12 @@ default_rules() {  # Regeln je Pfad (JSON-Teil ohne Klammern)
   esac
 }
 
-if [ "$USE_SCAN" = "true" ]; then
+if [ "$USE_SCAN" = "true" ] && [ "$IS_TERMUX" = "true" ]; then
+  echo "== Untersuche Termux auf ${HOST_NAME} =="
+  add_item "$HOME" home j "Termux-Heimverzeichnis: Scripte und Einstellungen (ohne Modelle, Builds, Caches, Logs)" f
+  add_item "${PREFIX}/etc" system j "Termux-Konfiguration (sshd, Profile)"
+  add_item "${PREFIX}/var/service" dienst j "termux-services (Dienste und Logs-Einstellungen)"
+elif [ "$USE_SCAN" = "true" ]; then
   echo "== Untersuche Host ${HOST_NAME} =="
   add_item /etc system j "Systemkonfiguration (fstab, Netz, Dienste, Samba, Cron)"
   add_item /root home j "Heimverzeichnis root (ohne Caches)"
@@ -212,7 +234,9 @@ done
 NJSON="$(jarr "${NATIVE[@]}")"
 [ "${#NATIVE[@]}" -eq 0 ] && NJSON="[]"
 
-PAYLOAD="{\"host_name\":\"$(json_escape "$HOST_NAME")\",\"fingerprint\":\"${FPR}\",\"ip_suffix\":\"${IP_SUFFIX}\",\"update_config\":${UPDATE_CFG},\"containers\":[${CJSON}],\"db_containers\":[${DJSON}],\"extra_paths\":[${PJSON_ALL}],\"native_dbs\":${NJSON},\"seen_containers\":$(jarr "${SEEN[@]}"),\"auto_add_containers\":true,\"auto_update\":true,\"inventory\":[${IJSON}]}"
+TJSON=""
+[ "$IS_TERMUX" = "true" ] && TJSON="\"platform\":\"termux\",\"transport\":\"upload\","
+PAYLOAD="{\"host_name\":\"$(json_escape "$HOST_NAME")\",\"fingerprint\":\"${FPR}\",\"ip_suffix\":\"${IP_SUFFIX}\",\"update_config\":${UPDATE_CFG},\"containers\":[${CJSON}],\"db_containers\":[${DJSON}],\"extra_paths\":[${PJSON_ALL}],\"native_dbs\":${NJSON},\"seen_containers\":$(jarr "${SEEN[@]}"),\"auto_add_containers\":true,\"auto_update\":true,${TJSON}\"inventory\":[${IJSON}]}"
 if [ "$DRY" = "true" ]; then
   echo "== Nur Untersuchung - nichts gesendet. Ziel waere ${ORCH_URL}/api/enroll =="
   [ -n "$IP_SUFFIX" ] && echo "Zielordner auf dem NAS: ${HOST_NAME}_${IP_SUFFIX}"
@@ -244,6 +268,26 @@ bash -n "$TMP" || die "Heruntergeladenes Script hat Syntaxfehler - Abbruch."
 install -d -m 700 "$TARGET_DIR"
 SCRIPT="${TARGET_DIR}/full_backup_${HOST_ID}.sh"
 install -m 700 "$TMP" "$SCRIPT"
+if [ "$IS_TERMUX" = "true" ]; then
+  # Termux: Benutzer-Crontab + crond als termux-service (startet ueber termux-services/Termux:Boot)
+  LOGF="${PREFIX:-/data/data/com.termux/files/usr}/var/log/hai-backup_${HOST_ID}.log"
+  mkdir -p "${LOGF%/*}"
+  { crontab -l 2>/dev/null | grep -v "hai-backup/full_backup_" || true
+    printf '%s bash %s >> %s 2>&1\n' "$CRON_SCHEDULE" "$SCRIPT" "$LOGF"; } | crontab -
+  if command -v sv-enable >/dev/null 2>&1; then
+    sv-enable crond >/dev/null 2>&1 || true
+    sv up crond >/dev/null 2>&1 || true
+  fi
+  echo "== Fertig: Host-ID ${HOST_ID}, Script ${SCRIPT}, Zeitplan '${CRON_SCHEDULE}' (Crontab, crond) =="
+  if command -v sv >/dev/null 2>&1 && sv status crond 2>/dev/null | grep -q '^run'; then
+    echo "crond laeuft."
+  else
+    echo "Hinweis: crond laeuft noch nicht. Pruefen: sv status crond (Paket termux-services, App Termux:Boot)."
+  fi
+  echo "Gesichert wird per Upload zum Backup-Server - eine eingehaengte Freigabe ist nicht noetig."
+  if [ "$RUN_NOW" = "true" ]; then bash "$SCRIPT"; else echo "Erster Lauf: bash ${SCRIPT}"; fi
+  exit $?
+fi
 install -d "$CRON_DIR"
 printf '%s root %s >> /var/log/backup_%s.log 2>&1\n' "$CRON_SCHEDULE" "$SCRIPT" "$HOST_ID" > "${CRON_DIR}/hai-backup-${HOST_ID}"
 chmod 644 "${CRON_DIR}/hai-backup-${HOST_ID}"

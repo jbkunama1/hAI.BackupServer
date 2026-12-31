@@ -1,6 +1,7 @@
 """Geschaeftslogik (framework-frei, daher unabhaengig von FastAPI testbar)."""
 import hashlib
 import json
+import os
 import re
 import secrets
 import time
@@ -137,6 +138,7 @@ class Service:
                 host.inventory, host.inventory_at = exists.inventory, exists.inventory_at
                 host.known_containers = exists.known_containers
                 host.legacy, host.legacy_cleanup = exists.legacy, exists.legacy_cleanup
+                host.platform, host.transport = exists.platform, exists.transport
             cs.upsert_host(cfg, host)
         self.config.update(fn)
         self.store.audit(actor, "host_save", host.host_id)
@@ -173,7 +175,7 @@ class Service:
         self.store.audit(actor, "settings_update", "monitoring")
 
     # ---- Enrollment ------------------------------------------------------
-    def enroll(self, payload: dict, update_config: bool = False) -> dict:
+    def enroll(self, payload: dict, update_config: bool = False, client_ip: str = "") -> dict:
         fpr = v.fingerprint(str(payload.get("fingerprint", "")))
         name = v.host_name(str(payload.get("host_name", "")))
         rejected = []
@@ -200,6 +202,10 @@ class Service:
         inventory = self.clean_inventory(payload.get("inventory") or [])
         dest = ""
         ip = str(payload.get("ip_suffix", "")).strip()
+        if not ip and re.fullmatch(r"192\.168\.\d{1,3}\.\d{1,3}", client_ip or ""):
+            ip = client_ip.rsplit(".", 1)[1]          # z. B. Termux: IP-Ermittlung auf dem Geraet nicht moeglich
+        platform = "termux" if payload.get("platform") == "termux" else ""
+        transport = "upload" if payload.get("transport") == "upload" else ""
         if ip.isdigit() and 0 < int(ip) < 255:
             dest = v.host_name(f"{name}_{int(ip)}")
         mon_nas = self.cfg().get("nas_mount_default", "highfishNAS25")
@@ -213,6 +219,11 @@ class Service:
                         h["inventory"], h["inventory_at"] = inventory, now_iso()
                     if seen:
                         h["known_containers"] = sorted(set(h.get("known_containers") or []) | set(seen))
+                    for k, val in (("platform", platform), ("transport", transport)):
+                        if val:
+                            h[k] = val
+                        else:
+                            h.pop(k, None)
                     if update_config:
                         h["host_name"] = name
                         h["containers"] = [c.to_dict() for c in containers]
@@ -235,7 +246,8 @@ class Service:
                               inventory=inventory, inventory_at=now_iso() if inventory else "",
                               auto_add_containers=bool(payload.get("auto_add_containers", True)),
                               auto_update=bool(payload.get("auto_update", True)),
-                              known_containers=sorted(seen))
+                              known_containers=sorted(seen),
+                              platform=platform, transport=transport)
             hosts.append(host.validate().to_dict())
             return hid, token, True, True, ""
         hid, token, created, changed, own_cron = self.config.update(fn)
@@ -526,3 +538,44 @@ class Service:
             self.store.audit(actor, f"cleanup_{r['action']}" + ("" if r["ok"] else "_failed"), r["path"],
                              r.get("target") or r.get("error", ""))
         return res
+
+    # ---- Upload (Geraete ohne eingehaengte Freigabe, z. B. Termux) ---------
+    def upload_dest(self, cleaner, host_id: str) -> Path:
+        host = self.host(host_id)
+        if host.transport != "upload":
+            raise v.ValidationError("Dieser Host sichert auf die eingehaengte Freigabe, nicht per Upload.")
+        if not cleaner or not cleaner.available():
+            raise v.ValidationError("Backup-Ziel ist im Server nicht eingehaengt (BACKUP_ROOT).")
+        d = cleaner.root / (host.dest_name or host.host_name)
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def receive_upload(self, cleaner, host_id: str, bundle: Path, failed: bool) -> dict:
+        """bundle = unkomprimiertes tar mit dem Inhalt von current/ (Archive, system/, paths_map.txt ...)."""
+        import shutil
+        import tarfile
+        dest = self.upload_dest(cleaner, host_id)
+        part = dest / ".current.part"
+        shutil.rmtree(part, ignore_errors=True)
+        part.mkdir()
+        try:
+            with tarfile.open(bundle, "r:") as t:
+                t.extractall(part, filter="data")      # keine absoluten Pfade, kein "..", keine Geraete
+        except (tarfile.TarError, OSError) as e:
+            shutil.rmtree(part, ignore_errors=True)
+            raise v.ValidationError(f"Archiv unbrauchbar: {str(e)[:120]}")
+        moved = []
+        for f in sorted(part.glob("alt_client_*.tar.gz")):   # gesicherte Alt-Scripte bleiben dauerhaft liegen
+            if not (dest / f.name).exists():
+                os.replace(f, dest / f.name)
+                moved.append(f.name)
+        cur, prev = dest / "current", dest / "previous"
+        shutil.rmtree(prev, ignore_errors=True)
+        if cur.exists():
+            os.replace(cur, prev)
+        os.replace(part, cur)
+        if not failed:
+            shutil.rmtree(prev, ignore_errors=True)
+        size = sum(p.stat().st_size for p in cur.rglob("*") if p.is_file())
+        self.store.audit(f"host:{host_id}", "upload", host_id, f"bytes={size} alt={len(moved)} failed={failed}")
+        return {"status": "ok", "size_bytes": size, "dest": dest.name, "moved": moved}

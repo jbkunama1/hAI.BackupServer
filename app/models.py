@@ -148,6 +148,8 @@ class HostConfig:
     known_containers: List[str] = field(default_factory=list)   # schon gesehene Container (auch abgewaehlte)
     legacy: List[dict] = field(default_factory=list)   # alte Backup-Cronjobs/Scripte auf dem Client (Nachscan)
     legacy_cleanup: bool = False                       # beim naechsten Lauf sichern und entfernen
+    platform: str = ""                                 # "" = Linux, "termux" = Android/Termux ohne root
+    transport: str = ""                                # "" = Freigabe eingehaengt, "upload" = per HTTP zum Server
 
     @property
     def uses_docker(self) -> bool:
@@ -187,6 +189,10 @@ class HostConfig:
             d["legacy"] = list(self.legacy)
         if self.legacy_cleanup:
             d["legacy_cleanup"] = True
+        if self.platform:
+            d["platform"] = self.platform
+        if self.transport:
+            d["transport"] = self.transport
         return d
 
     def public_dict(self):
@@ -219,10 +225,16 @@ class HostConfig:
             known_containers=list(data.get("known_containers") or []),
             legacy=list(data.get("legacy") or []),
             legacy_cleanup=bool(data.get("legacy_cleanup", False)),
+            platform=data.get("platform") or "",
+            transport=data.get("transport") or "",
         )
 
     def validate(self) -> "HostConfig":
         v.host_id(self.host_id)
+        if self.platform not in ("", "termux"):
+            raise v.ValidationError(f"Unbekannte Plattform: {self.platform[:20]}")
+        if self.transport not in ("", "upload"):
+            raise v.ValidationError(f"Unbekannter Uebertragungsweg: {self.transport[:20]}")
         v.host_name(self.host_name)
         v.label(self.nas_mount)
         if self.dest_name:

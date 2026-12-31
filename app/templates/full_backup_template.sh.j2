@@ -29,7 +29,15 @@ EMAIL_TO={{ email_to|shq }}
 ENABLE_VERSIONING={{ 'true' if versioning_enabled else 'false' }}
 VERSION_KEEP_COUNT={{ versioning_keep_count }}
 
+PLATFORM={{ platform|shq }}
+TRANSPORT={{ transport|shq }}
+{% if platform == "termux" %}
+STATE_DIR="${HAI_STATE_DIR:-${PREFIX:-/data/data/com.termux/files/usr}/var/lib/hai-backup}/${HOST_ID}"
+{% else %}
 STATE_DIR="${HAI_STATE_DIR:-/var/lib/hai-backup}/${HOST_ID}"
+{% endif %}
+# Upload: lokal in STATE_DIR/staging bauen und als ein Archiv zum Server schicken
+[ "$TRANSPORT" = "upload" ] && BACKUP_DEST="${STATE_DIR}/staging"
 SPOOL_DIR="${STATE_DIR}/spool"
 # Lokales Log auf der Platte (nicht /var/log: bei DietPi im RAM). Jeder Lauf zusaetzlich
 # als eigene Datei auf der Freigabe unter <Ziel>/logs/.
@@ -219,6 +227,7 @@ legacy_cleanup() {
   done <<< "$list"
   name="alt_client_$(date +%Y-%m-%d_%H-%M-%S).tar.gz"
   out="${BACKUP_DEST}/${name}"
+  [ "$TRANSPORT" = "upload" ] && out="${RUN_DEST}/${name}"     # Server legt es neben current ab
   if [ "$nrel" -gt 0 ]; then
     tar -czf "${out}.part" -C "$tmpd" . -C / "${rel[@]}"
   else
@@ -323,6 +332,12 @@ nas_mounted() {
 }
 
 check_nas() {
+  if [ "$TRANSPORT" = "upload" ]; then
+    mkdir -p "$BACKUP_DEST" || fatal "Arbeitsordner ${BACKUP_DEST} nicht anlegbar"
+    curl -fsS -m 15 -o /dev/null "${ORCH_URL}/healthz" 2>/dev/null || fatal "Backup-Server ${ORCH_URL} nicht erreichbar (Upload)"
+    NAS_OK=true
+    return 0
+  fi
   local p="$NAS_BASE_PATH" target fstype ok t
   if [ "$REQUIRE_NAS_MOUNT" = "true" ]; then
     command -v findmnt >/dev/null 2>&1 || fatal "findmnt fehlt - NAS-Mount nicht pruefbar"
@@ -479,6 +494,11 @@ backup_native_db() {
 backup_system_info() {
   local d="${RUN_DEST}/system"
   mkdir -p "$d"
+  if [ "$PLATFORM" = "termux" ]; then
+    { pkg list-installed 2>/dev/null || dpkg --get-selections 2>/dev/null; } > "${d}/termux-packages.txt" || true
+    ls -la "${PREFIX:-}/var/service" > "${d}/termux-services.txt" 2>/dev/null || true
+    [ -d "${HOME}/llm_models" ] && find "${HOME}/llm_models" -maxdepth 2 -type f -printf '%s\t%TY-%Tm-%Td\t%P\n' > "${d}/llm_models.txt" 2>/dev/null
+  fi
   { uname -a; cat /etc/os-release 2>/dev/null; } > "${d}/system.txt" 2>/dev/null || true
   command -v dpkg >/dev/null 2>&1 && dpkg --get-selections > "${d}/packages.txt" 2>/dev/null
   command -v apt-mark >/dev/null 2>&1 && apt-mark showmanual > "${d}/packages-manual.txt" 2>/dev/null
@@ -501,6 +521,26 @@ backup_db() {
   if ! docker exec "$name" pg_dumpall -U "$user" | gzip > "$out"; then
     note_fail "DB-Dump ${name} fehlgeschlagen"
     rm -f "$out"
+  fi
+}
+
+# Upload-Modus: fertigen Stand (current) als ein tar zum Server schicken.
+# Der Server tauscht dort current/previous und legt alt_client_* daneben ab.
+upload_run() {
+  local b="${STATE_DIR}/bundle.tar" st=ok rc out
+  [ "$FAILED" -eq 0 ] || st=error
+  log "Lade Sicherung zum Server hoch"
+  if ! tar -cf "$b" -C "$RUN_DEST" .; then
+    note_fail "Upload-Archiv konnte nicht erstellt werden"; rm -f "$b"; return 0
+  fi
+  out="$(curl -fsS -m 3600 -X POST -T "$b" -H "X-Host-Token: ${HOST_TOKEN}" -H "X-Run-Status: ${st}" \
+         -H 'Content-Type: application/x-tar' "${ORCH_URL}/api/hosts/${HOST_ID}/upload" 2>&1)"; rc=$?
+  rm -f "$b"
+  if [ "$rc" -eq 0 ]; then
+    log "Upload ok: $(printf '%s' "$out" | tr -d '\n' | cut -c1-200)"
+    rm -rf "${BACKUP_DEST}/previous"
+  else
+    note_fail "Upload zum Server fehlgeschlagen: $(printf '%s' "$out" | tr -d '\n' | cut -c1-200)"
   fi
 }
 
@@ -544,6 +584,7 @@ backup_main() {
     [ "$FAILED" -eq 0 ] && rm -rf "${BACKUP_DEST}/previous"
   fi
   legacy_cleanup
+  [ "$TRANSPORT" = "upload" ] && upload_run
   if [ "$ENABLE_VERSIONING" = "true" ]; then
     log "Bereinige alte Versionen (behalte ${VERSION_KEEP_COUNT})"
     ( cd "$BACKUP_DEST" && ls -1dt ./20*/ 2>/dev/null | tail -n +$((VERSION_KEEP_COUNT + 1)) | xargs -r rm -rf -- ) || note_warn "Versionsbereinigung fehlgeschlagen"
