@@ -138,8 +138,10 @@ def test_backup_script_cleans_legacy(svc, env):
     (tmp / "bin" / "curl").write_text(FAKE_CURL)
     old_sh = tmp / "Scripts" / "full_backup_5.sh"
     mk(old_sh, "#!/bin/sh\necho alt\n")
+    rel_sh = tmp / "Scripts" / "full_backup_11.sh"
+    mk(rel_sh, "#!/bin/sh\necho alt11\n")
     cronf = tmp / "crontab.txt"
-    cronf.write_text(f"# m h dom mon dow\nMAILTO=root\n15 15 * * * sh {old_sh}\n32 1 * * * /sbin/shutdown -r now\n")
+    cronf.write_text(f"# m h dom mon dow\nMAILTO=root\n15 15 * * * sh {old_sh}\n21 21 * * * cd {rel_sh.parent}/ && sh full_backup_11.sh\n32 1 * * * /sbin/shutdown -r now\n")
     crond = tmp / "cron.d"
     mk(crond / "oldbackup", f"0 4 * * * root {old_sh} >/dev/null\n")
     mk(crond / "hai-backup-5", "0 3 * * * root /opt/backup/full_backup_5.sh\n")
@@ -153,13 +155,14 @@ def test_backup_script_cleans_legacy(svc, env):
     assert r.returncode == 0, r.stdout + r.stderr
     inv = [json.loads(l.split(" ", 1)[1]) for l in (tmp / "logs" / "curl.log").read_text().splitlines() if "/inventory " in l]
     leg = inv[-1]["legacy"]
-    assert {(x["source"], x["script"]) for x in leg} == {("crontab", str(old_sh)), ("/etc/cron.d/oldbackup", str(old_sh))}
+    assert {(x["source"], x["script"]) for x in leg} == {("crontab", str(old_sh)), ("crontab", str(rel_sh)),
+                                                         ("/etc/cron.d/oldbackup", str(old_sh))}
     assert old_sh.exists() and "# deaktiviert" not in cronf.read_text()
     # 2. Lauf mit Freigabe
     e["FAKE_CLEANUP"] = "true"
     r = subprocess.run(["bash", str(p)], env=e, capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert not old_sh.exists()
+    assert not old_sh.exists() and not rel_sh.exists()
     ct = cronf.read_text()
     assert f"# deaktiviert (hAI.BackupServer): 15 15 * * * sh {old_sh}" in ct and "32 1 * * * /sbin/shutdown -r now\n" in ct
     assert "# deaktiviert" in (crond / "oldbackup").read_text()
@@ -171,5 +174,5 @@ def test_backup_script_cleans_legacy(svc, env):
     assert "./crontab_root.txt" in names and "./cron.d_oldbackup" in names and str(old_sh).lstrip("/") in names
     done = [l for l in (tmp / "logs" / "curl.log").read_text().splitlines() if "/legacy_done " in l]
     body = json.loads(done[-1].split(" ", 1)[1])
-    assert body["ok"] is True and body["removed"] == [str(old_sh)]
+    assert body["ok"] is True and sorted(body["removed"]) == sorted([str(old_sh), str(rel_sh)])
     svc.legacy_done("5", body)                                   # Server versteht die Meldung

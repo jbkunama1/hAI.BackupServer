@@ -193,6 +193,9 @@ legacy_scan() {
     printf '%s' "$l" | grep -Eiq 'backup' || continue
     printf '%s' "$l" | grep -Eq 'hai-backup|/opt/backup/full_backup_' && continue
     s="$(printf '%s' "$l" | grep -oE '/[A-Za-z0-9._/@+-]+\.sh' | head -n1 || true)"
+    if [ -z "$s" ]; then   # relativ: "cd /ordner && sh script.sh" bzw. "cd /ordner; ./script.sh"
+      s="$(printf '%s' "$l" | sed -nE 's#.*cd +(/[A-Za-z0-9._/@+-]+) *(&&|;) *((ba)?sh +)?(\./)?([A-Za-z0-9._@+-]+\.sh).*#\1/\6#p' | sed 's#//*#/#g' | head -n1)"
+    fi
     case "$s" in /opt/backup/*) s="" ;; esac
     printf '%s\t%s\t%s\n' "$src" "$l" "$s"
   done
