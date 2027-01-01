@@ -262,7 +262,7 @@ HOST_ID="$(printf '%s\n' "$RESP" | sed -n 's/^HOST_ID=\([A-Za-z0-9_-]\{1,32\}\)$
 HOST_TOKEN="$(printf '%s\n' "$RESP" | sed -n 's/^HOST_TOKEN=\([A-Za-z0-9_-]\{20,128\}\)$/\1/p' | head -n1)"
 CRON_SCHEDULE="$(printf '%s\n' "$RESP" | sed -n 's/^CRON_SCHEDULE=\([0-9*/, -]\{1,60\}\)$/\1/p' | head -n1)"
 [ -n "$HOST_ID" ] && [ -n "$HOST_TOKEN" ] || die "Unerwartete Serverantwort."
-CRON_SCHEDULE="${CRON_SCHEDULE:-0 3 * * *}"
+CRON_SCHEDULE="${CRON_SCHEDULE:-0 1 * * 0}"
 
 printf 'X-Host-Token: %s\n' "$HOST_TOKEN" > "$HDR"
 curl -fsS -m 30 -H "@${HDR}" "${ORCH_URL}/script/${HOST_ID}" -o "$TMP" || die "Script-Download fehlgeschlagen."
