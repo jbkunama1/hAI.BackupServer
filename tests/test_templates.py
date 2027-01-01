@@ -25,10 +25,11 @@ def ctx(svc, **extra):
 def test_all_pages_render_with_real_data(svc, env):
     svc.submit_report("5", {"status": "error", "run_id": "run-xyz-0001", "message": "<script>alert(1)</script>"})
     rows = svc.overview()
-    counts = {r["state"]: 1 for r in rows}
     host = svc.host("5")
-    out = env.get_template("dashboard.html").render(ctx(svc, rows=rows, counts=counts, nas_base_path="/mnt/x"))
-    assert "highfish5" in out and "FEHLER" in out
+    board = svc.board()
+    out = env.get_template("dashboard.html").render(ctx(svc, board=board, rows=board["cards"], counts=board["counts"],
+                                                        disk={"free": 5 << 30, "total": 10 << 30, "used_pct": 50}, nas_base_path="/mnt/x"))
+    assert "highfish5" in out and "FEHLER" in out and "<script>alert" not in out
     mon = env.get_template("monitoring.html").render(ctx(svc, runs=svc.store.list_runs(limit=10), hosts=[host], selected=""))
     assert "&lt;script&gt;" in mon and "<script>alert" not in mon           # XSS-sicher
     det = env.get_template("host_detail.html").render(ctx(svc, host=host, info=rows[0], runs=svc.store.list_runs("5")))

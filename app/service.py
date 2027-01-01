@@ -37,6 +37,54 @@ def stagger(schedule: str, index: int, step: int = SLOT_MINUTES) -> str:
     return " ".join([str(t % 60), str(t // 60)] + f[2:])
 
 
+WEEKDAYS = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]
+
+
+def next_run(schedule: str, now: datetime) -> Optional[datetime]:
+    """Naechster Start fuer einfache Cron-Ausdruecke (Minute/Stunde fest, Wochentag * oder Liste)."""
+    f = (schedule or "").split()
+    if len(f) != 5 or not f[0].isdigit() or not f[1].isdigit() or f[2] != "*" or f[3] != "*":
+        return None
+    if f[4] == "*":
+        days = set(range(7))
+    else:
+        try:
+            days = {(int(d) - 1) % 7 for d in f[4].split(",")}   # Cron: 0/7 = So -> Python 6
+        except ValueError:
+            return None
+    base = now.replace(hour=int(f[1]), minute=int(f[0]), second=0, microsecond=0)
+    for add in range(8):
+        cand = base + timedelta(days=add)
+        if cand > now and cand.weekday() in days:
+            return cand
+    return None
+
+
+def schedule_text(schedule: str) -> str:
+    f = (schedule or "").split()
+    if len(f) == 5 and f[0].isdigit() and f[1].isdigit() and f[2] == f[3] == "*":
+        t = f"{int(f[1]):02d}:{int(f[0]):02d}"
+        if f[4] == "*":
+            return f"täglich {t}"
+        try:
+            return ", ".join(WEEKDAYS[(int(d) - 1) % 7] for d in f[4].split(",")) + f" {t}"
+        except ValueError:
+            pass
+    return schedule or "–"
+
+
+def age_text(iso: Optional[str], now: datetime) -> str:
+    t = parse_iso(iso) if iso else None
+    if not t:
+        return "nie"
+    h = (now - t).total_seconds() / 3600
+    if h < 1:
+        return "vor weniger als 1 h"
+    if h < 48:
+        return f"vor {int(h)} h"
+    return f"vor {int(h // 24)} Tagen"
+
+
 class Service:
     def __init__(self, config: cs.ConfigStore, store: Store, orchestrator_host: str,
                  cron_schedule: str = "0 3 * * *", enroll_token: str = "", generated_dir=None):
@@ -542,6 +590,38 @@ class Service:
         st["hours"] = hours
         return st
 
+
+    def board(self, now: Optional[datetime] = None) -> dict:
+        """Daten fuer die Geraete-Uebersicht: Zustand, letzter Lauf, naechster Lauf, Verlauf."""
+        now = now or datetime.now(timezone.utc)
+        local = now.astimezone()
+        cfg = self.cfg()
+        cards, total, upcoming = [], 0, None
+        for r in self.overview(now):
+            h = r["host_obj"]
+            sch = self.schedule_for(h.host_id, cfg)
+            nxt = next_run(sch, local)
+            ok = self.store.last_success(h.host_id)
+            size = int((ok or {}).get("size_bytes") or 0)
+            total += size
+            if nxt and not h.monitoring_paused and (upcoming is None or nxt < upcoming[0]):
+                upcoming = (nxt, h.host_name)
+            cards.append(r | {
+                "schedule": sch, "schedule_text": schedule_text(sch),
+                "next_text": f"{WEEKDAYS[nxt.weekday()]} {nxt:%d.%m. %H:%M}" if nxt else "–",
+                "success_age": age_text(r.get("last_success_at"), now),
+                "size": size, "dest": h.dest_name or h.host_name,
+                "platform": "Termux" if h.platform == "termux" else "Linux",
+                "recent": list(reversed(self.store.list_runs(h.host_id, 8))),
+            })
+        order = {"error": 0, "overdue": 1, "unknown": 2, "no_report": 3, "warning": 4, "running": 5, "ok": 6, "paused": 7}
+        cards.sort(key=lambda c: (order.get(c["state"], 5), c["host"]["host_name"].lower()))
+        counts = {}
+        for c in cards:
+            counts[c["state"]] = counts.get(c["state"], 0) + 1
+        return {"cards": cards, "counts": counts, "total_size": total,
+                "upcoming": f"{WEEKDAYS[upcoming[0].weekday()]} {upcoming[0]:%d.%m. %H:%M} · {upcoming[1]}" if upcoming else "–",
+                "attention": sum(1 for c in cards if c["state"] in ("error", "overdue", "unknown", "no_report", "warning"))}
 
     # ---- Aufraeumen auf dem Backup-Ziel ------------------------------------
     def dest_names(self) -> List[str]:
