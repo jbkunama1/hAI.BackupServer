@@ -27,7 +27,7 @@ def rule_args(rules) -> list:
             + [f"k:{p}:{n}" for p, n in rules.keep_newest])
 
 
-def render_backup_script(host: HostConfig, cfg: dict, orchestrator_host: str) -> str:
+def render_backup_script(host: HostConfig, cfg: dict, orchestrator_host: str, cron_schedule: str = "") -> str:
     from confstore import monitoring
     host.validate()
     v.path(cfg.get("nas_base_path", "/mnt/highfishNAS25/Sicherung"))
@@ -53,6 +53,7 @@ def render_backup_script(host: HostConfig, cfg: dict, orchestrator_host: str) ->
         orchestrator_url=f"http://{orchestrator_host}:8080",
         host_token=host.host_token, auto_update=host.auto_update,
         platform=host.platform, transport=host.transport,
+        cron_schedule=v.cron_schedule(cron_schedule) if cron_schedule else "",
         generated_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     )
 

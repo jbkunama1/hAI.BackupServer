@@ -186,7 +186,7 @@ Dafür hängt der Orchestrator das Backup-Ziel (`BACKUP_ROOT`, Standard `/mnt/hi
 |---|---|---|
 | `BASIC_AUTH_USER` / `BASIC_AUTH_PASSWORD` | `admin` / **Pflicht** | Admin-Zugang (Web-UI, API) |
 | `ORCHESTRATOR_HOST` | `192.168.178.26` | Adresse in generierten Scripten |
-| `CRON_SCHEDULE` | `0 3 * * *` | Zeitplan auf den Clients |
+| `CRON_SCHEDULE` | `0 1 * * 0` | Start-Zeitplan (sonntags 01:00); jeder weitere Host ohne eigenen Plan bekommt 30 Minuten später sein Fenster |
 | `ENROLL_TOKEN` | leer = aus | Token für `enroll.sh` |
 | `CONFIG_HOST_DIR` | `/opt/hai-backupserver/config` | Host-Ordner für `hosts.yml` und Datenbank |
 | `BACKUP_ROOT` | `/mnt/highfishNAS25/Sicherung` | Backup-Ziel, das der Filebrowser zeigt |
@@ -240,3 +240,11 @@ Termux-Hosts haben kein root und können die Freigabe nicht einhängen. `enroll.
 - Gesichert werden `$HOME` (ohne `llm_models/`, `llama.cpp/`, `go/`, `.cargo/`, `.cache/`, `.npm/`, `storage/`, Logs), `$PREFIX/etc` und `$PREFIX/var/service`. Dazu kommen Paket- und Dienstlisten.
 - Das Skript packt die Sicherung lokal und lädt sie per `POST /api/hosts/{id}/upload` hoch (Host-Token, Kopf `X-Run-Status`). Der Server legt sie unter `<name>_<ip>/current` ab und behält `previous`, bis ein Lauf erfolgreich war.
 - Die Größengrenze stellt die Umgebungsvariable `UPLOAD_MAX_MB` ein (Standard 4096).
+
+## Zeitplan (wöchentlich, gestaffelt)
+
+Standard ist eine Sicherung pro Woche, sonntags ab 01:00. Damit nicht alle Geräte gleichzeitig sichern, vergibt der Server jedem Host ohne eigenen Zeitplan ein Fenster in Anmelde-Reihenfolge, jeweils 30 Minuten versetzt (01:00, 01:30, 02:00 …). Ein eigener Zeitplan im Host-Formular hat Vorrang.
+
+Das Backup-Skript gleicht bei jedem Lauf seine Cron-Zeile mit dem Server ab (`/etc/cron.d/hai-backup-<id>` bzw. Crontab unter Termux) und ersetzt nur die fünf Zeitfelder. Neue Zeitpläne kommen so ohne erneutes Enroll auf die Geräte.
+
+Bei wöchentlichem Plan das erwartete Intervall in den Einstellungen auf 192 Stunden setzen.

@@ -12,7 +12,7 @@ services:
     environment:
       - TZ=Europe/Berlin
       - ORCHESTRATOR_HOST=${ORCHESTRATOR_HOST:-192.168.178.26}
-      - CRON_SCHEDULE=${CRON_SCHEDULE:-0 3 * * *}
+      - CRON_SCHEDULE=${CRON_SCHEDULE:-0 1 * * 0}
       - BASIC_AUTH_USER=${BASIC_AUTH_USER:-admin}
       - BASIC_AUTH_PASSWORD=${BASIC_AUTH_PASSWORD:?BASIC_AUTH_PASSWORD muss in .env gesetzt sein}
       # Leer = Enrollment deaktiviert (fail-closed)

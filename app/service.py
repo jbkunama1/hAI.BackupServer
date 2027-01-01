@@ -25,6 +25,18 @@ class NotFound(LookupError):
     pass
 
 
+SLOT_MINUTES = 30
+
+
+def stagger(schedule: str, index: int, step: int = SLOT_MINUTES) -> str:
+    """Verschiebt Minute/Stunde eines Cron-Ausdrucks um index*step Minuten (innerhalb des Tages)."""
+    f = schedule.split()
+    if len(f) != 5 or not f[0].isdigit() or not f[1].isdigit() or index <= 0:
+        return schedule
+    t = (int(f[1]) * 60 + int(f[0]) + index * step) % 1440
+    return " ".join([str(t % 60), str(t // 60)] + f[2:])
+
+
 class Service:
     def __init__(self, config: cs.ConfigStore, store: Store, orchestrator_host: str,
                  cron_schedule: str = "0 3 * * *", enroll_token: str = "", generated_dir=None):
@@ -54,7 +66,24 @@ class Service:
 
     # ---- Scripte ---------------------------------------------------------
     def render_script(self, host_id: str) -> str:
-        return sg.render_backup_script(self.host(host_id), self.cfg(), self.orchestrator_host)
+        return sg.render_backup_script(self.host(host_id), self.cfg(), self.orchestrator_host, self.schedule_for(host_id))
+
+    def schedule_for(self, host_id: str, cfg: dict = None) -> str:
+        """Eigener Zeitplan des Hosts oder ein gestaffeltes Zeitfenster aus dem Standard.
+
+        Hosts ohne eigenen Zeitplan bekommen in Anmelde-Reihenfolge je SLOT_MINUTES
+        Abstand, damit nicht alle gleichzeitig sichern (z. B. So 01:00, 01:30, 02:00 ...).
+        """
+        cfg = cfg if cfg is not None else self.cfg()
+        plain, own = [], ""
+        for h in cfg.get("hosts") or []:
+            if str(h.get("host_id")) == host_id:
+                own = h.get("cron_schedule") or ""
+            if not h.get("cron_schedule"):
+                plain.append(str(h.get("host_id")))
+        if own:
+            return own
+        return stagger(self.cron_schedule, plain.index(host_id) if host_id in plain else len(plain))
 
     def regenerate(self, host_id: str) -> str:
         text = self.render_script(host_id)
@@ -253,7 +282,7 @@ class Service:
         hid, token, created, changed, own_cron = self.config.update(fn)
         self.store.audit("enroll", "host_enroll", hid, f"created={created} config_updated={changed} rejected={len(rejected)}")
         return {"host_id": hid, "host_token": token, "created": created, "config_updated": changed,
-                "cron_schedule": own_cron or self.cron_schedule, "rejected_paths": rejected}
+                "cron_schedule": own_cron or self.schedule_for(hid), "rejected_paths": rejected}
 
     @staticmethod
     def _parse_payload_containers(items, rejected: list) -> List[ContainerConfig]:

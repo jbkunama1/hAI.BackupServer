@@ -42,7 +42,7 @@ ENROLL_TOKEN = os.environ.get("ENROLL_TOKEN", "")
 svc = Service(
     cs.ConfigStore(CONFIG_DIR / "hosts.yml", CONFIG_DIR / "hosts.yml.example"),
     Store(os.environ.get("DB_PATH", str(CONFIG_DIR / "backupserver.db"))),
-    ORCHESTRATOR_HOST, os.environ.get("CRON_SCHEDULE", "0 3 * * *"), ENROLL_TOKEN, GENERATED_DIR)
+    ORCHESTRATOR_HOST, os.environ.get("CRON_SCHEDULE", "0 1 * * 0"), ENROLL_TOKEN, GENERATED_DIR)
 
 CLEANER = Cleanup(os.environ.get("BACKUP_ROOT_DIR", "/backup"))
 
