@@ -124,3 +124,15 @@ def test_pages_render(api):
         r = c.get(path, auth=ADMIN)
         assert r.status_code == 200, path
 
+
+
+def test_dashboard_device_cards(api):
+    c, m = api
+    h = {"X-Host-Token": tok(m, "a")}
+    c.post("/api/hosts/a/report", json={"status": "ok", "run_id": "run-aaaa-0009", "size_bytes": 2048,
+                                         "duration_seconds": 61}, headers=h)
+    html = c.get("/", auth=ADMIN).text
+    assert html.count('class="device ') == 2
+    assert "alpha" in html and "beta" in html and "So " in html and "Nächster Lauf" in html
+    assert 'class="dot ok"' in html and "2.0 KB" in html
+    assert html.index("<h2>beta") < html.index("<h2>alpha")          # ohne Meldung zuerst (braucht Aufmerksamkeit)

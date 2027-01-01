@@ -1,28 +1,46 @@
 {% extends "base.html" %}
 {% block title %}Dashboard · hAI.BackupServer{% endblock %}
+{% block head %}<meta http-equiv="refresh" content="120">{% endblock %}
 {% block content %}
-<div class="stats">
+<section class="summary" aria-label="Zusammenfassung">
+  <div class="card stat {{ 'alarm' if board.attention else 'good' }}"><strong>{{ board.attention }}</strong><span class="muted">{{ 'brauchen Aufmerksamkeit' if board.attention else 'alles in Ordnung' }}</span></div>
+  <div class="card stat"><strong>{{ rows|length }}</strong><span class="muted">Geräte</span></div>
+  <div class="card stat"><strong>{{ board.total_size|human_size }}</strong><span class="muted">letzte Sicherungen gesamt</span></div>
+  {% if disk %}<div class="card stat"><strong>{{ disk.free|human_size }}</strong><span class="muted">frei auf dem Ziel ({{ disk.used_pct }} % belegt)</span>
+    <span class="bar" aria-hidden="true"><span style="width:{{ disk.used_pct }}%" class="{{ 'err' if disk.used_pct >= 90 else ('warn' if disk.used_pct >= 75 else 'ok') }}"></span></span></div>{% endif %}
+  <div class="card stat"><strong class="small">{{ board.upcoming }}</strong><span class="muted">nächster Lauf</span></div>
+</section>
+
+<div class="legend muted">
   {% for key, label in [('ok','OK'),('warning','Warnung'),('error','Fehler'),('overdue','Überfällig'),('no_report','Keine Meldung'),('paused','Pausiert')] %}
-  <div class="card stat"><strong>{{ counts.get(key, 0) }}</strong><span class="muted">{{ label }}</span></div>
-  {% endfor %}
+  {% if counts.get(key) %}<span>{{ label }}: <strong>{{ counts[key] }}</strong></span>{% endif %}{% endfor %}
+  <span>· Ziel <code class="inline">{{ nas_base_path }}</code> · aktualisiert sich alle 2 min</span>
 </div>
-<div class="card"><p class="muted">Backup-Ziel: <code class="inline">{{ nas_base_path }}</code> · Orchestrator: <strong>{{ orchestrator_host }}:8080</strong></p></div>
-<div class="tablewrap"><table>
-  <thead><tr><th>Host</th><th>ID</th><th>Container</th><th>Status</th><th>Letzte Meldung</th><th>Aktionen</th></tr></thead>
-  <tbody>
-  {% for r in rows %}
-  <tr>
-    <td>{{ r.host.host_name }}</td>
-    <td><span class="pill">{{ r.host.host_id }}</span></td>
-    <td>{{ r.host.containers|length }} + {{ r.host.db_containers|length }} DB</td>
-    <td><span class="pill {{ r.pill }}">{{ r.label }}</span>{% if r.overdue and r.state not in ('overdue','unknown') %} <span class="pill err">ÜBERFÄLLIG</span>{% endif %}
-      {% if r.detail %}<div class="muted">{{ r.detail }}</div>{% endif %}</td>
-    <td>{% if r.last %}{{ r.last.first_seen_at|fmt_ts }}<div class="muted">{{ r.last.duration_seconds|fmt_dur }} · {{ r.last.size_bytes|human_size }}</div>{% else %}<span class="muted">–</span>{% endif %}</td>
-    <td class="row"><a class="btn secondary" href="/hosts/{{ r.host.host_id }}">Details</a><a class="btn secondary" href="/hosts/{{ r.host.host_id }}/edit">Bearbeiten</a></td>
-  </tr>
-  {% else %}
-  <tr><td colspan="6" class="muted">Noch keine Hosts. Lege einen an oder nutze das <a href="/enroll">Enroll-Script</a>.</td></tr>
-  {% endfor %}
-  </tbody>
-</table></div>
+
+<section class="devices" aria-label="Geräte">
+{% for r in rows %}
+  <article class="device st-{{ r.pill }}">
+    <header class="dev-head">
+      <div><h2>{{ r.host.host_name }}</h2><span class="muted"><code class="inline">{{ r.dest }}</code> · {{ r.platform }}</span></div>
+      <span class="pill {{ r.pill }}">{{ r.label }}</span>
+    </header>
+    {% if r.overdue and r.state not in ('overdue','unknown') %}<p><span class="pill err">ÜBERFÄLLIG</span></p>{% endif %}
+    {% if r.detail %}<p class="detail">{{ r.detail }}</p>{% endif %}
+    <dl>
+      <div><dt>Letzte Sicherung</dt><dd>{{ r.success_age }}</dd></div>
+      <div><dt>Größe</dt><dd>{{ r.size|human_size if r.size else '–' }}</dd></div>
+      <div><dt>Dauer</dt><dd>{{ r.last.duration_seconds|fmt_dur if r.last else '–' }}</dd></div>
+      <div><dt>Nächster Lauf</dt><dd>{{ r.next_text if not r.host.monitoring_paused else 'pausiert' }}</dd></div>
+      <div><dt>Zeitplan</dt><dd>{{ r.schedule_text }}</dd></div>
+      <div><dt>Inhalt</dt><dd>{{ r.host.containers|length }} Container · {{ r.host.extra_paths|length }} Pfade{% if r.host.native_dbs %} · DB{% endif %}</dd></div>
+    </dl>
+    <div class="history" aria-label="Letzte Läufe">
+      {% for run in r.recent %}<span class="dot {{ {'ok':'ok','warning':'warn','error':'err','running':'info'}.get(run.status,'muted') }}" title="{{ run.first_seen_at|fmt_ts }} · {{ run.status|upper }} · {{ run.size_bytes|human_size }}"></span>{% else %}<span class="muted">noch keine Läufe</span>{% endfor %}
+    </div>
+    <footer class="row"><a class="btn secondary" href="/hosts/{{ r.host.host_id }}">Details</a><a class="btn secondary" href="/monitoring?host={{ r.host.host_id }}">Verlauf</a><a class="btn secondary" href="/hosts/{{ r.host.host_id }}/edit">Bearbeiten</a></footer>
+  </article>
+{% else %}
+  <div class="card muted">Noch keine Hosts. Lege einen an oder nutze das <a href="/enroll">Enroll-Script</a>.</div>
+{% endfor %}
+</section>
 {% endblock %}

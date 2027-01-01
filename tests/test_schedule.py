@@ -43,3 +43,13 @@ def test_cron_sync_rewrites_termux_crontab(svc, tmp_path):
     lines = tab.read_text().splitlines()
     assert lines[0] == "0 4 * * 0 bash $HOME/auto_update.sh"  # fremde Zeile unveraendert
     assert lines[1] == f"0 1 * * 0 bash {script} >> /log/x.log 2>&1"
+
+
+def test_next_run_and_text():
+    from datetime import datetime
+    from service import next_run, schedule_text
+    fri = datetime(2027, 1, 1, 12, 0)                          # Freitag
+    assert next_run("0 1 * * 0", fri) == datetime(2027, 1, 3, 1, 0)
+    assert next_run("30 2 * * *", fri) == datetime(2027, 1, 2, 2, 30)
+    assert next_run("*/5 * * * *", fri) is None
+    assert schedule_text("30 1 * * 0") == "So 01:30" and schedule_text("0 3 * * *") == "täglich 03:00"

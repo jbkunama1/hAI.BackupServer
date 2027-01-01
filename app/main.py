@@ -8,6 +8,7 @@ Zugriffsmodell:
 import hashlib
 import hmac
 import os
+import shutil
 import re
 import secrets
 import time
@@ -277,13 +278,17 @@ def health(_: str = Depends(require_admin)):
 # ---------------------------------------------------------------- Web-UI --
 @app.get("/")
 def dashboard(request: Request, user: str = Depends(require_admin)):
-    rows = svc.overview()
-    counts = {}
-    for r in rows:
-        counts[r["state"]] = counts.get(r["state"], 0) + 1
+    board = svc.board()
+    disk = None
+    if CLEANER.available():
+        try:
+            du = shutil.disk_usage(CLEANER.root)
+            disk = {"free": du.free, "total": du.total, "used_pct": round(100 * du.used / du.total)}
+        except OSError:
+            disk = None
     cfg = svc.cfg()
-    return page(request, "dashboard.html", user, "dashboard", rows=rows, counts=counts,
-                nas_base_path=cfg.get("nas_base_path", ""))
+    return page(request, "dashboard.html", user, "dashboard", board=board, counts=board["counts"],
+                rows=board["cards"], disk=disk, nas_base_path=cfg.get("nas_base_path", ""))
 
 
 @app.get("/monitoring")
